@@ -379,33 +379,52 @@ type TrueCopyCreateOptions struct {
 
 	// Optional dynamic raidcom registration prior to paircreate:
 	PVOL            string  // Primary LDEV ID (local array)
-	SVOL            string  // Secondary LDEV ID (remote array)
+	SVOL            string  // Secondary LDEV ID (remote array) or "auto"
+	CreateSVOL      bool    // Auto-create a matching-capacity remote S-VOL on RemoteClient
+	SVOLPoolID      int     // DP pool for auto-created remote S-VOL (-1 = inherit P-VOL pool)
+	SVOLName        string  // Optional nickname for remote S-VOL
+	SVOLDedupe      bool    // Enable deduplication (+ compression) on auto-created remote S-VOL
+	SVOLCompression bool    // Enable compression on auto-created remote S-VOL
+	SVOLSaving      string  // Explicit capacity saving override for remote S-VOL
+	SVOLSavingMode  string  // Optional inline | post_process for remote S-VOL
+	SVOLDRS         bool    // Enable DRS on auto-created remote S-VOL
 	LocalDG         string  // Local device group name (defaults to <Group>_P if PVOL set)
-	RemoteDG        string  // Remote device group name (defaults to <Group>_S if SVOL set)
+	RemoteDG        string  // Remote device group name (defaults to <Group>_S if PVOL set)
 	CreateCopyGroup bool    // Also run `raidcom add copy_grp` on local and remote arrays
-	MirrorID        *int    // Optional MU# for copy group creation (nil = omit)
-	RemoteClient    *Client // Remote array HORCM client (required when registering SVOL)
+	MirrorID        *int    // Optional MU# 0..3 (nil = auto-select free MU# in dynamic mode)
+	SkipMUCheck     bool    // Skip pre-flight MU# occupancy & capacity checks
+	RemoteClient    *Client // Remote array HORCM client (required when registering PVOL/SVOL)
 
-	Wait    bool          // Wait for PAIR synchronization via pairevtwait
-	Timeout time.Duration // Wait timeout
+	Wait          bool             // Wait for PAIR synchronization via pairevtwait
+	Split         bool             // Automatically split to PSUS after PAIR synchronization
+	SVOLReadWrite bool             // Pass -rw to pairsplit when --split is set (make S-VOL read/write)
+	Simplex       bool             // Automatically unpair (`pairsplit -S`) to SMPL after PAIR synchronization
+	HorcmSync     HorcmSyncOptions // Optional: edit local/remote horcm<N>.conf and restart HORCM(s) as dsan001
+	Timeout       time.Duration    // Wait timeout
 }
 
 // TrueCopyCreateResult summarizes a completed TrueCopy pair creation.
 type TrueCopyCreateResult struct {
-	Group           string     `json:"group"`
-	DevName         string     `json:"dev_name,omitempty"`
-	Fence           string     `json:"fence"`
-	Direction       string     `json:"direction"`
-	PVOL            string     `json:"pvol,omitempty"`
-	SVOL            string     `json:"svol,omitempty"`
-	RegisteredDGs   bool       `json:"registered_dgs,omitempty"`
-	CreatedCopyGrp  bool       `json:"created_copy_group,omitempty"`
-	FinalStatus     string     `json:"final_status"`
-	CopyPct         int        `json:"copy_pct,omitempty"`
-	Pairs           []PairInfo `json:"pairs,omitempty"`
-	DurationMs      int64      `json:"duration_ms"`
-	DryRun          bool       `json:"dry_run,omitempty"`
-	Commands        []string   `json:"commands,omitempty"`
+	Group          string            `json:"group"`
+	DevName        string            `json:"dev_name,omitempty"`
+	Fence          string            `json:"fence"`
+	Direction      string            `json:"direction"`
+	PVOL           string            `json:"pvol,omitempty"`
+	SVOL           string            `json:"svol,omitempty"`
+	SVOLCreated    bool              `json:"svol_created,omitempty"`
+	SVOLName       string            `json:"svol_name,omitempty"`
+	MirrorID       string            `json:"mirror_id,omitempty"`
+	RegisteredDGs  bool              `json:"registered_dgs,omitempty"`
+	CreatedCopyGrp bool              `json:"created_copy_group,omitempty"`
+	Split          bool              `json:"split,omitempty"`
+	Simplex        bool              `json:"simplex,omitempty"`
+	HorcmSync      *HorcmSyncSummary `json:"horcm_sync,omitempty"`
+	FinalStatus    string            `json:"final_status"`
+	CopyPct        int               `json:"copy_pct,omitempty"`
+	Pairs          []PairInfo        `json:"pairs,omitempty"`
+	DurationMs     int64             `json:"duration_ms"`
+	DryRun         bool              `json:"dry_run,omitempty"`
+	Commands       []string          `json:"commands,omitempty"`
 }
 
 // ValidateFence checks a TrueCopy fence level string.
@@ -422,9 +441,11 @@ func ValidateFence(raw string) (string, error) {
 	}
 }
 
-// CreateTrueCopyPair optionally registers P-VOL/S-VOL device groups & copy groups
-// across primary/secondary arrays, executes TrueCopy `paircreate`, optionally waits
-// for `PAIR`, and verifies pair state with `pairdisplay -fcx`.
+// CreateTrueCopyPair optionally inspects TrueCopy MU# availability, auto-creates
+// a matching-capacity remote S-VOL, registers P-VOL/S-VOL device & copy groups
+// across primary/secondary arrays, executes TrueCopy `paircreate`, optionally
+// waits for `PAIR`, optionally splits (`PSUS`) or unpairs (`SMPL`), and verifies
+// final state with `pairdisplay -fcx`.
 func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyCreateOptions) (*TrueCopyCreateResult, error) {
 	start := time.Now()
 
@@ -454,24 +475,32 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 	if opts.CopyPace < 0 || opts.CopyPace > 15 {
 		return nil, fmt.Errorf("--pace must be between 1 and 15 (got %d)", opts.CopyPace)
 	}
+	if opts.MirrorID != nil && (*opts.MirrorID < 0 || *opts.MirrorID >= MaxTrueCopyMUs) {
+		return nil, fmt.Errorf("TrueCopy --mu %d out of range (valid mirror units: 0..3)", *opts.MirrorID)
+	}
 
 	res := &TrueCopyCreateResult{
 		Group:     group,
 		DevName:   strings.TrimSpace(opts.DevName),
 		Fence:     fence,
 		Direction: dir,
+		Split:     opts.Split,
+		Simplex:   opts.Simplex,
 		DryRun:    localClient.DryRun,
 	}
 
-	// Step 1 (optional): Dynamic device_grp & copy_grp registration on primary & secondary arrays.
+	// Step 1 (optional): Dynamic pre-flight MU# check, optional remote S-VOL creation,
+	// and device_grp / copy_grp registration across primary & secondary arrays.
 	hasPVOL := strings.TrimSpace(opts.PVOL) != ""
 	hasSVOL := strings.TrimSpace(opts.SVOL) != ""
-	if hasPVOL || hasSVOL {
-		if !hasPVOL || !hasSVOL {
-			return nil, fmt.Errorf("both --pvol and --svol must be specified for dynamic TrueCopy registration")
+	dynamicTC := hasPVOL || hasSVOL || opts.CreateSVOL
+
+	if dynamicTC {
+		if !hasPVOL {
+			return nil, fmt.Errorf("--pvol is required for dynamic TrueCopy registration / --create-svol")
 		}
 		if opts.RemoteClient == nil {
-			return nil, fmt.Errorf("--remote-instance is required when registering --pvol/--svol")
+			return nil, fmt.Errorf("--remote-instance (-R) is required for dynamic TrueCopy registration / --create-svol")
 		}
 		if res.DevName == "" {
 			return nil, fmt.Errorf("--dev (pair device name) is required when registering --pvol/--svol")
@@ -481,13 +510,237 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 		if err != nil {
 			return nil, fmt.Errorf("invalid --pvol %q: %w", opts.PVOL, err)
 		}
-		svolID, err := ldevid.Parse(opts.SVOL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid --svol %q: %w", opts.SVOL, err)
-		}
-		res.PVOL = pvolID.Hex()
-		res.SVOL = svolID.Hex()
+		pvolHex := pvolID.Hex()
+		res.PVOL = pvolHex
 
+		svolSpec := strings.TrimSpace(opts.SVOL)
+		if svolSpec == "" {
+			if opts.CreateSVOL {
+				svolSpec = "auto"
+			} else {
+				return nil, fmt.Errorf("--svol is required (or pass --create-svol to auto-provision a matching remote S-VOL)")
+			}
+		}
+		svolIsAuto := strings.EqualFold(svolSpec, "auto")
+		var (
+			svolID  ldevid.ID
+			svolHex = svolSpec
+		)
+		if !svolIsAuto {
+			svolID, err = ldevid.Parse(svolSpec)
+			if err != nil {
+				return nil, fmt.Errorf("invalid --svol %q: %w", opts.SVOL, err)
+			}
+			svolHex = svolID.Hex()
+		}
+
+		// Validate remote S-VOL capacity saving flags early before touching any array.
+		var savingVal, savingMode string
+		if opts.CreateSVOL || svolIsAuto {
+			savingVal, _, err = ResolveCapacitySaving(opts.SVOLSaving, opts.SVOLDedupe, opts.SVOLCompression)
+			if err != nil {
+				return nil, fmt.Errorf("remote S-VOL saving: %w", err)
+			}
+			savingMode, err = ValidateSavingMode(opts.SVOLSavingMode)
+			if err != nil {
+				return nil, fmt.Errorf("remote S-VOL saving mode: %w", err)
+			}
+			if savingMode != "" && (savingVal == "" || savingVal == SavingDisable) {
+				return nil, fmt.Errorf("--svol-saving-mode requires --svol-compression or --svol-dedupe")
+			}
+		}
+
+		// Step 1a: Inspect local P-VOL (needed for Serial#, capacity, and pool).
+		var (
+			pvolBlocks   uint64
+			pvolPool     string
+			localSerial  string
+			remoteSerial string
+		)
+		needPVOLInspect := opts.CreateSVOL || svolIsAuto || !opts.SkipMUCheck || opts.HorcmSync.Enabled
+		if needPVOLInspect {
+			if localClient.DryRun {
+				_, _ = localClient.Raidcom(ctx, "get", "ldev", "-ldev_id", pvolHex, "-fx")
+				localSerial = "<LOCAL_SERIAL>"
+			} else {
+				pInfo, err := localClient.GetLDEV(ctx, pvolID)
+				if err != nil {
+					return nil, fmt.Errorf("inspect local P-VOL %s before TrueCopy pair creation: %w", pvolHex, err)
+				}
+				pvolBlocks = pInfo.CapacityBlocks
+				pvolPool = strings.TrimSpace(pInfo.PoolID)
+				localSerial = strings.TrimSpace(pInfo.Serial)
+				if localSerial == "" {
+					if sys, sysErr := localClient.GetSystemInfo(ctx); sysErr == nil {
+						localSerial = strings.TrimSpace(sys.Serial)
+					}
+				}
+			}
+		}
+
+		// Step 1b: Pre-flight TrueCopy MU# check on local P-VOL BEFORE creating any remote S-VOL or groups!
+		var selectedMUStr string
+		selectedMU := -1
+		if opts.MirrorID != nil {
+			selectedMU = *opts.MirrorID
+			selectedMUStr = strconv.Itoa(selectedMU)
+		}
+
+		if !opts.SkipMUCheck {
+			if localClient.DryRun {
+				if opts.MirrorID != nil {
+					_, _ = InspectLDEVMUs(ctx, localClient, localSerial, pvolID, false, []int{*opts.MirrorID})
+				} else {
+					_, _ = InspectLDEVMUs(ctx, localClient, localSerial, pvolID, false, []int{0, 1, 2, 3})
+					selectedMUStr = "<AUTO_MU>"
+				}
+			} else {
+				if localSerial == "" {
+					return nil, fmt.Errorf("could not determine local array serial for P-VOL %s", pvolHex)
+				}
+				reqMU := -1
+				if opts.MirrorID != nil {
+					reqMU = *opts.MirrorID
+				}
+				pickedMU, err := selectFreeTrueCopyMU(ctx, localClient, localSerial, pvolID, reqMU)
+				if err != nil {
+					return nil, err
+				}
+				selectedMU = pickedMU
+				selectedMUStr = strconv.Itoa(pickedMU)
+			}
+		}
+		res.MirrorID = selectedMUStr
+
+		// Step 1c: If using an existing remote S-VOL, pre-flight check capacity match & MU# occupancy.
+		if !opts.CreateSVOL && !svolIsAuto && !opts.SkipMUCheck {
+			if opts.RemoteClient.DryRun {
+				_, _ = opts.RemoteClient.Raidcom(ctx, "get", "ldev", "-ldev_id", svolHex, "-fx")
+				checkMU := 0
+				if selectedMU > 0 {
+					checkMU = selectedMU
+				}
+				_, _ = InspectLDEVMUs(ctx, opts.RemoteClient, "<REMOTE_SERIAL>", svolID, false, []int{checkMU})
+			} else {
+				sInfo, err := opts.RemoteClient.GetLDEV(ctx, svolID)
+				if err != nil {
+					return nil, fmt.Errorf("inspect remote S-VOL %s before TrueCopy pair creation: %w", svolHex, err)
+				}
+				if pvolBlocks > 0 && sInfo.CapacityBlocks > 0 && pvolBlocks != sInfo.CapacityBlocks {
+					return nil, fmt.Errorf("TrueCopy capacity mismatch: local P-VOL %s is %d blocks, remote S-VOL %s is %d blocks (must be identical)",
+						pvolHex, pvolBlocks, svolHex, sInfo.CapacityBlocks)
+				}
+				remoteSerial = strings.TrimSpace(sInfo.Serial)
+				if remoteSerial == "" {
+					if sys, sysErr := opts.RemoteClient.GetSystemInfo(ctx); sysErr == nil {
+						remoteSerial = strings.TrimSpace(sys.Serial)
+					}
+				}
+				if remoteSerial != "" {
+					checkMUs := []int{0}
+					if selectedMU > 0 {
+						checkMUs = append(checkMUs, selectedMU)
+					}
+					sStatuses, err := InspectLDEVMUs(ctx, opts.RemoteClient, remoteSerial, svolID, false, checkMUs)
+					if err != nil {
+						return nil, fmt.Errorf("pre-flight check remote S-VOL %s: %w", svolHex, err)
+					}
+					for _, st := range sStatuses {
+						if st.InUse && (st.MU == selectedMU || strings.EqualFold(st.Role, "S-VOL")) {
+							return nil, fmt.Errorf("remote S-VOL %s is already paired on TrueCopy MU# %d (role=%s status=%s paired_ldev=%s)",
+								svolHex, st.MU, st.Role, st.Status, st.PairedLDEV)
+						}
+					}
+				}
+			}
+		}
+
+		// Step 1d: Optionally auto-create a matching-capacity DP-VOL S-VOL on the remote array.
+		if opts.CreateSVOL || svolIsAuto {
+			if !localClient.DryRun && pvolBlocks == 0 {
+				return nil, fmt.Errorf("could not determine block capacity of local P-VOL %s", pvolHex)
+			}
+			capArg := "<PVOL_CAPACITY_BLK>"
+			if pvolBlocks > 0 {
+				capArg = strconv.FormatUint(pvolBlocks, 10)
+			}
+
+			var poolArg string
+			if opts.SVOLPoolID >= 0 {
+				poolArg = strconv.Itoa(opts.SVOLPoolID)
+			} else if pvolPool != "" && !strings.EqualFold(pvolPool, "NONE") && pvolPool != "-" {
+				poolArg = pvolPool
+			} else if opts.RemoteClient.DryRun {
+				poolArg = "<PVOL_POOL_ID>"
+			} else {
+				return nil, fmt.Errorf("could not infer DP pool from local P-VOL %s; specify --svol-pool <pool_id>", pvolHex)
+			}
+
+			addArgs := []string{
+				"add", "ldev",
+				"-pool", poolArg,
+				"-ldev_id", svolHex,
+				"-capacity", capArg,
+			}
+			if savingVal != "" {
+				addArgs = append(addArgs, "-capacity_saving", savingVal)
+				if savingMode != "" {
+					addArgs = append(addArgs, "-capacity_saving_mode", savingMode)
+				}
+			}
+			if opts.SVOLDRS {
+				addArgs = append(addArgs, "-drs", "enable")
+			}
+			addArgs = append(addArgs, "-request_id", "auto")
+
+			addRes, err := opts.RemoteClient.Raidcom(ctx, addArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("create remote TrueCopy S-VOL: %w", err)
+			}
+
+			if opts.RemoteClient.DryRun {
+				_, _ = opts.RemoteClient.WaitCommandStatus(ctx, "<REQID>", 2*time.Minute)
+				if svolIsAuto {
+					svolHex = "<AUTO_SVOL_LDEV>"
+				}
+			} else {
+				reqID, err := ParseReqID(addRes.Stdout)
+				if err != nil {
+					return nil, fmt.Errorf("parse REQID for remote S-VOL creation: %w", err)
+				}
+				st, err := opts.RemoteClient.WaitCommandStatus(ctx, reqID, 2*time.Minute)
+				if err != nil {
+					return nil, fmt.Errorf("wait for remote S-VOL creation: %w", err)
+				}
+				if s := strings.TrimSpace(st.Serial); s != "" && s != "-" {
+					remoteSerial = s
+				}
+				if svolIsAuto {
+					id, err := parseRaidcomLDEVField(st.ObjectID)
+					if err != nil {
+						return nil, fmt.Errorf("parse auto-assigned remote S-VOL ID %q: %w", st.ObjectID, err)
+					}
+					svolID = id
+					svolHex = id.Hex()
+				}
+			}
+			res.SVOLCreated = true
+		}
+		res.SVOL = svolHex
+
+		if name := strings.TrimSpace(opts.SVOLName); name != "" {
+			if err := runAsyncRaidcom(ctx, opts.RemoteClient, 2*time.Minute, "name remote S-VOL",
+				"modify", "ldev",
+				"-ldev_id", svolHex,
+				"-ldev_name", name,
+				"-request_id", "auto",
+			); err != nil {
+				return nil, err
+			}
+			res.SVOLName = name
+		}
+
+		// Step 1e: Register local/remote device groups and optional copy group with chosen MU#.
 		localDG := strings.TrimSpace(opts.LocalDG)
 		if localDG == "" {
 			localDG = group + "_P"
@@ -497,30 +750,67 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 			remoteDG = group + "_S"
 		}
 
-		if err := localClient.AddDeviceGroupMember(ctx, localDG, res.DevName, pvolID, 1); err != nil {
+		if err := addDeviceGroupByHex(ctx, localClient, localDG, res.DevName, pvolHex); err != nil {
 			return nil, fmt.Errorf("register local P-VOL: %w", err)
 		}
-		if err := opts.RemoteClient.AddDeviceGroupMember(ctx, remoteDG, res.DevName, svolID, 1); err != nil {
-			return nil, fmt.Errorf("register remote S-VOL: %w", err)
+		if err := addDeviceGroupByHex(ctx, opts.RemoteClient, remoteDG, res.DevName, svolHex); err != nil {
+			_ = deleteDeviceGroupByHex(ctx, localClient, localDG, pvolHex)
+			return nil, fmt.Errorf("register remote S-VOL (rolled back local DG entry): %w", err)
 		}
 		res.RegisteredDGs = true
 
 		if opts.CreateCopyGroup {
-			mu := -1
-			if opts.MirrorID != nil {
-				mu = *opts.MirrorID
+			localCGArgs := []string{"add", "copy_grp", "-copy_grp_name", group, localDG}
+			remoteCGArgs := []string{"add", "copy_grp", "-copy_grp_name", group, remoteDG}
+			if selectedMUStr != "" {
+				localCGArgs = append(localCGArgs, "-mirror_id", selectedMUStr)
+				remoteCGArgs = append(remoteCGArgs, "-mirror_id", selectedMUStr)
 			}
-			if err := localClient.AddCopyGroup(ctx, group, []string{localDG}, mu, -1); err != nil {
+			if _, err := localClient.Raidcom(ctx, localCGArgs...); err != nil {
+				_ = deleteDeviceGroupByHex(ctx, opts.RemoteClient, remoteDG, svolHex)
+				_ = deleteDeviceGroupByHex(ctx, localClient, localDG, pvolHex)
 				return nil, fmt.Errorf("create local copy group: %w", err)
 			}
-			if err := opts.RemoteClient.AddCopyGroup(ctx, group, []string{remoteDG}, mu, -1); err != nil {
-				return nil, fmt.Errorf("create remote copy group: %w", err)
+			if _, err := opts.RemoteClient.Raidcom(ctx, remoteCGArgs...); err != nil {
+				_ = localClient.DeleteCopyGroup(ctx, group)
+				_ = deleteDeviceGroupByHex(ctx, opts.RemoteClient, remoteDG, svolHex)
+				_ = deleteDeviceGroupByHex(ctx, localClient, localDG, pvolHex)
+				return nil, fmt.Errorf("create remote copy group (rolled back local copy group): %w", err)
 			}
 			res.CreatedCopyGrp = true
 		}
+
+		// Step 1f (optional): Update local & remote horcm<N>.conf and restart HORCM(s) as dsan001 before paircreate.
+		if opts.HorcmSync.Enabled {
+			if remoteSerial == "" {
+				if opts.RemoteClient.DryRun {
+					remoteSerial = "<REMOTE_SERIAL>"
+				} else if sys, sysErr := opts.RemoteClient.GetSystemInfo(ctx); sysErr == nil {
+					remoteSerial = strings.TrimSpace(sys.Serial)
+				}
+			}
+			hs, err := syncHorcmConfigs(ctx, horcmSyncParams{
+				Group:        group,
+				DevName:      res.DevName,
+				LocalDG:      localDG,
+				RemoteDG:     remoteDG,
+				LocalSerial:  localSerial,
+				RemoteSerial: remoteSerial,
+				PVOLHex:      pvolHex,
+				SVOLHex:      svolHex,
+				MirrorID:     selectedMUStr,
+				LocalClient:  localClient,
+				RemoteClient: opts.RemoteClient,
+				Opts:         opts.HorcmSync,
+			})
+			if err != nil {
+				return nil, err
+			}
+			res.HorcmSync = hs
+		}
 	}
 
-	// Step 2: Execute TrueCopy `paircreate` (mrcf=false -> HORCC_MRCF not set).
+	// Step 2: Execute TrueCopy `paircreate` (mrcf=false -> HORCC_MRCF explicitly unset).
 	targetArgs := []string{"-g", group}
 	if res.DevName != "" {
 		targetArgs = append(targetArgs, "-d", res.DevName)
@@ -547,12 +837,14 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 		return nil, fmt.Errorf("TrueCopy paircreate -g %s: %w", group, err)
 	}
 
-	// Step 3 (optional): Wait for PAIR synchronization.
-	if opts.Wait {
-		timeoutSec := int(opts.Timeout.Seconds())
-		if timeoutSec <= 0 {
-			timeoutSec = 1800
-		}
+	timeoutSec := int(opts.Timeout.Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 1800
+	}
+
+	// Step 3 (optional): Wait for PAIR synchronization (also required before --split / --simplex).
+	needPairWait := opts.Wait || opts.Split || opts.Simplex
+	if needPairWait {
 		waitArgs := append([]string{}, targetArgs...)
 		waitArgs = append(waitArgs, "-s", "pair", "-t", strconv.Itoa(timeoutSec))
 		if _, err := localClient.PairCmd(ctx, "pairevtwait", false, waitArgs...); err != nil {
@@ -560,7 +852,33 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 		}
 	}
 
-	// Step 4: Verify pair status via `pairdisplay -fcx`.
+	// Step 4 (optional): Auto-split to PSUS (or unpair to SMPL via -S).
+	desiredState := "PAIR"
+	if !needPairWait {
+		desiredState = "COPY"
+	}
+	if opts.Split || opts.Simplex {
+		splitArgs := append([]string{}, targetArgs...)
+		waitState := "psus"
+		desiredState = "PSUS"
+		if opts.Simplex {
+			splitArgs = append(splitArgs, "-S")
+			waitState = "smpl"
+			desiredState = "SMPL"
+		} else if opts.SVOLReadWrite {
+			splitArgs = append(splitArgs, "-rw")
+		}
+		if _, err := localClient.PairCmd(ctx, "pairsplit", false, splitArgs...); err != nil {
+			return nil, fmt.Errorf("TrueCopy pairsplit -g %s: %w", group, err)
+		}
+		waitSplitArgs := append([]string{}, targetArgs...)
+		waitSplitArgs = append(waitSplitArgs, "-s", waitState, "-t", strconv.Itoa(timeoutSec))
+		if _, err := localClient.PairCmd(ctx, "pairevtwait", false, waitSplitArgs...); err != nil {
+			return nil, fmt.Errorf("wait for TrueCopy %s on %s: %w", desiredState, group, err)
+		}
+	}
+
+	// Step 5: Verify pair status via `pairdisplay -fcx`.
 	pairs, dispErr := pairDisplayGroup(ctx, localClient, group, res.DevName, false, false)
 	if !localClient.DryRun && dispErr == nil && len(pairs) > 0 {
 		res.Pairs = pairs
@@ -573,17 +891,166 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 			res.SVOL = pairs[0].PairedLDEV
 		}
 	} else if localClient.DryRun {
-		res.FinalStatus = "PAIR"
-		if !opts.Wait {
-			res.FinalStatus = "COPY"
-		}
+		res.FinalStatus = desiredState
 	} else {
-		res.FinalStatus = "CREATED"
+		res.FinalStatus = desiredState
 	}
 
 	res.DurationMs = time.Since(start).Milliseconds()
 	if localClient.DryRun {
 		res.Commands = MergePlannedCommands(localClient, opts.RemoteClient)
+	}
+	return res, nil
+}
+
+// PairActionOptions configures standalone pair split, resync, and delete commands.
+type PairActionOptions struct {
+	Group         string
+	DevName       string
+	MRCF          bool          // Export HORCC_MRCF=1 (ShadowImage)
+	SVOLReadWrite bool          // Pass -rw on split (TrueCopy S-VOL read/write)
+	QuickSplit    bool          // Pass -fq quick on split (ShadowImage)
+	Simplex       bool          // Pass -S on split (delete pair -> SMPL)
+	CopyPace      int           // Copy pace (-c 1..15) for resync
+	SwapResync    bool          // Pass -swaps on resync (TrueCopy swap/failback)
+	Wait          bool          // Wait via pairevtwait for target state
+	Timeout       time.Duration // Max wait duration
+}
+
+// PairActionResult summarizes a completed split, resync, or delete action.
+type PairActionResult struct {
+	Action      string     `json:"action"`
+	Group       string     `json:"group"`
+	DevName     string     `json:"dev_name,omitempty"`
+	FinalStatus string     `json:"final_status"`
+	CopyPct     int        `json:"copy_pct,omitempty"`
+	Pairs       []PairInfo `json:"pairs,omitempty"`
+	DurationMs  int64      `json:"duration_ms"`
+	DryRun      bool       `json:"dry_run,omitempty"`
+	Commands    []string   `json:"commands,omitempty"`
+}
+
+// SplitPair suspends/splits a replication pair (to PSUS, or SMPL if opts.Simplex).
+func SplitPair(ctx context.Context, client *Client, opts PairActionOptions) (*PairActionResult, error) {
+	start := time.Now()
+	group := strings.TrimSpace(opts.Group)
+	if group == "" {
+		return nil, fmt.Errorf("--group is required")
+	}
+
+	targetArgs := []string{"-g", group}
+	if d := strings.TrimSpace(opts.DevName); d != "" {
+		targetArgs = append(targetArgs, "-d", d)
+	}
+
+	splitArgs := append([]string{}, targetArgs...)
+	waitState := "psus"
+	action := "split"
+	if opts.Simplex {
+		splitArgs = append(splitArgs, "-S")
+		waitState = "smpl"
+		action = "delete"
+	} else if opts.QuickSplit && opts.MRCF {
+		splitArgs = append(splitArgs, "-fq", "quick")
+	} else if opts.SVOLReadWrite {
+		splitArgs = append(splitArgs, "-rw")
+	}
+
+	if _, err := client.PairCmd(ctx, "pairsplit", opts.MRCF, splitArgs...); err != nil {
+		return nil, fmt.Errorf("pairsplit -g %s: %w", group, err)
+	}
+
+	if opts.Wait {
+		timeoutSec := int(opts.Timeout.Seconds())
+		if timeoutSec <= 0 {
+			timeoutSec = 1800
+		}
+		waitArgs := append([]string{}, targetArgs...)
+		waitArgs = append(waitArgs, "-s", waitState, "-t", strconv.Itoa(timeoutSec))
+		if _, err := client.PairCmd(ctx, "pairevtwait", opts.MRCF, waitArgs...); err != nil {
+			return nil, fmt.Errorf("pairevtwait -s %s on %s: %w", waitState, group, err)
+		}
+	}
+
+	pairs, dispErr := pairDisplayGroup(ctx, client, group, opts.DevName, false, opts.MRCF)
+	res := &PairActionResult{
+		Action:      action,
+		Group:       group,
+		DevName:     strings.TrimSpace(opts.DevName),
+		FinalStatus: strings.ToUpper(waitState),
+		DurationMs:  time.Since(start).Milliseconds(),
+		DryRun:      client.DryRun,
+	}
+	if !client.DryRun && dispErr == nil && len(pairs) > 0 {
+		res.Pairs = pairs
+		res.FinalStatus = pairs[0].Status
+		res.CopyPct = pairs[0].CopyPct
+	}
+	if client.DryRun {
+		res.Commands = client.PlannedCommands()
+	}
+	return res, nil
+}
+
+// ResyncPair resynchronizes a suspended (PSUS/PSUE) replication pair back to PAIR.
+func ResyncPair(ctx context.Context, client *Client, opts PairActionOptions) (*PairActionResult, error) {
+	start := time.Now()
+	group := strings.TrimSpace(opts.Group)
+	if group == "" {
+		return nil, fmt.Errorf("--group is required")
+	}
+	if opts.CopyPace < 0 || opts.CopyPace > 15 {
+		return nil, fmt.Errorf("--pace must be between 1 and 15 (got %d)", opts.CopyPace)
+	}
+
+	targetArgs := []string{"-g", group}
+	if d := strings.TrimSpace(opts.DevName); d != "" {
+		targetArgs = append(targetArgs, "-d", d)
+	}
+
+	resyncArgs := append([]string{}, targetArgs...)
+	if opts.CopyPace > 0 {
+		resyncArgs = append(resyncArgs, "-c", strconv.Itoa(opts.CopyPace))
+	}
+	if opts.SwapResync {
+		resyncArgs = append(resyncArgs, "-swaps")
+	}
+
+	if _, err := client.PairCmd(ctx, "pairresync", opts.MRCF, resyncArgs...); err != nil {
+		return nil, fmt.Errorf("pairresync -g %s: %w", group, err)
+	}
+
+	if opts.Wait {
+		timeoutSec := int(opts.Timeout.Seconds())
+		if timeoutSec <= 0 {
+			timeoutSec = 1800
+		}
+		waitArgs := append([]string{}, targetArgs...)
+		waitArgs = append(waitArgs, "-s", "pair", "-t", strconv.Itoa(timeoutSec))
+		if _, err := client.PairCmd(ctx, "pairevtwait", opts.MRCF, waitArgs...); err != nil {
+			return nil, fmt.Errorf("pairevtwait -s pair on %s: %w", group, err)
+		}
+	}
+
+	pairs, dispErr := pairDisplayGroup(ctx, client, group, opts.DevName, false, opts.MRCF)
+	res := &PairActionResult{
+		Action:      "resync",
+		Group:       group,
+		DevName:     strings.TrimSpace(opts.DevName),
+		FinalStatus: "PAIR",
+		DurationMs:  time.Since(start).Milliseconds(),
+		DryRun:      client.DryRun,
+	}
+	if !opts.Wait {
+		res.FinalStatus = "COPY"
+	}
+	if !client.DryRun && dispErr == nil && len(pairs) > 0 {
+		res.Pairs = pairs
+		res.FinalStatus = pairs[0].Status
+		res.CopyPct = pairs[0].CopyPct
+	}
+	if client.DryRun {
+		res.Commands = client.PlannedCommands()
 	}
 	return res, nil
 }

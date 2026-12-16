@@ -30,10 +30,16 @@ func (a *App) runPair(ctx context.Context, g GlobalFlags, args []string) error {
 		return a.runPairCreate(ctx, g, rest)
 	case "list", "get", "show", "display", "ls":
 		return a.runPairList(ctx, g, rest)
+	case "split", "suspend":
+		return a.runPairSplit(ctx, g, false, rest)
+	case "resync":
+		return a.runPairResync(ctx, g, rest)
+	case "delete", "rm", "unpair":
+		return a.runPairSplit(ctx, g, true, rest)
 	case "rename", "mv":
 		return a.runPairRename(ctx, g, rest)
 	default:
-		return fmt.Errorf("unknown pair subcommand %q (valid: create, list, rename)", sub)
+		return fmt.Errorf("unknown pair subcommand %q (valid: create, list, split, resync, delete, rename)", sub)
 	}
 }
 
@@ -42,8 +48,11 @@ func (a *App) printPairHelp() {
   vspctl pair <subcommand> [flags]
 
 SUBCOMMANDS
-  create    Create a TrueCopy replication pair (existing group or dynamic PVOL/SVOL registration)
+  create    Create a TrueCopy pair (pre-flight MU# checks, optional remote --create-svol & --split)
   list      View replication pairs for a group, LDEV, or all groups concurrently [aliases: get, show, display, ls]
+  split     Suspend/split a pair to PSUS (or --simplex to SMPL) [alias: suspend]
+  resync    Resynchronize a suspended pair back to PAIR (supports --swaps)
+  delete    Delete/unpair a replication pair to SMPL [aliases: rm, unpair]
   rename    Rename a pair in array device group(s) or horcm<N>.conf [alias: mv]
 
 Run "vspctl pair <subcommand> --help" for command flags and examples.
@@ -53,25 +62,30 @@ Run "vspctl pair <subcommand> --help" for command flags and examples.
 func (a *App) runPairCreate(ctx context.Context, g GlobalFlags, args []string) error {
 	fs := a.newFlagSet("pair create", `USAGE
   vspctl pair create -I <instance> --group <copy_or_horcm_group> [flags]
-  vspctl pair create -I <local_inst> -R <remote_inst> --group <cg> --dev <name> --pvol <ldev> --svol <ldev> [flags]
+  vspctl pair create -I <local_inst> -R <remote_inst> --group <cg> --dev <name> --pvol <ldev> (--svol <ldev> | --create-svol) [flags]
 
 DESCRIPTION
   Creates a Hitachi TrueCopy (TC) replication pair.
   - Against an existing HORCM / copy group: executes TrueCopy paircreate with
     chosen fence level (never|status|data), direction (-vl|-vr), optional pace,
-    optional CTG consistency group (-fg), optional --wait for PAIR, and verifies
-    status with pairdisplay -fcx.
-  - With --pvol, --svol, and --remote-instance (-R): automatically registers the
-    P-VOL and S-VOL in local/remote device groups (and optionally creates the copy
-    group on both arrays via --create-copy-group) before running paircreate.
+    optional CTG consistency group (-fg), optional --wait / --split / --simplex,
+    and verifies status with pairdisplay -fcx.
+  - With --pvol and --remote-instance (-R): runs pre-flight MU# occupancy checks
+    (auto-selecting the lowest free MU# in 0..3 when --mu is omitted), optionally
+    auto-provisions an exact-size matching remote S-VOL (--create-svol, inheriting
+    P-VOL pool if --svol-pool is omitted), checks block-size & MU# parity for
+    existing S-VOLs, registers device & copy groups on both arrays, and runs
+    TrueCopy paircreate (+ optional --split / --simplex).
 
 EXAMPLES
   # Create TrueCopy pair for existing group "ora_tc" with fence=never
   vspctl pair create -I 100 --group ora_tc --dev vol01 --fence never --wait
 
-  # Full end-to-end TrueCopy setup across primary (I100) and secondary (I200) VSP 5600H arrays
+  # Full end-to-end TrueCopy setup: auto-create matching remote S-VOL on -R 200,
+  # auto-pick free MU#, enable dedupe+compression on S-VOL, sync, and split RW
   vspctl pair create -I 100 -R 200 --group ora_tc --dev vol01 \
-    --pvol 0x1000 --svol 0x2000 --create-copy-group --fence data --pace 5`)
+    --pvol 0x1000 --create-svol --svol-pool 0 --svol-name ora_svol_01 \
+    --svol-dedupe --svol-compression --create-copy-group --fence data --split --svol-rw`)
 
 	bindGlobalFlags(fs, &g)
 
@@ -88,16 +102,37 @@ EXAMPLES
 		noCopy          bool
 		pvol            string
 		svol            string
+		createSVOL      bool
+		svolPool        int
+		svolName        string
+		svolDedupe      bool
+		svolCompression bool
+		svolSaving      string
+		svolSavingMode  string
+		svolDRS         bool
 		localDG         string
 		remoteDG        string
 		createCopyGroup bool
 		mirrorID        int
+		skipMUCheck     bool
 		wait            bool
+		split           bool
+		svolRW          bool
+		simplex         bool
+		updateHorcm     bool
+		horcmMode       string
+		confDir         string
+		localConf       string
+		remoteConf      string
+		peerIP          string
+		peerService     string
+		horcmUser       string
+		noRestart       bool
 		waitTimeout     time.Duration
 	)
 
 	bindInstanceFlag(fs, &instFlag)
-	fs.Var(&remoteInstFlag, "R", "Remote HORCM instance number (required when registering --pvol/--svol)")
+	fs.Var(&remoteInstFlag, "R", "Remote HORCM instance number (required when registering --pvol/--svol or --create-svol)")
 	fs.Var(&remoteInstFlag, "remote-instance", "Alias for -R")
 	fs.StringVar(&runUser, "user", "", "Optional OS user to run CCI commands as (e.g. dsan001)")
 	fs.StringVar(&group, "group", "", "Copy group or HORCM_LDEV group name (required)")
@@ -109,14 +144,35 @@ EXAMPLES
 	fs.StringVar(&direction, "direction", "local", "Copy direction: local (-vl) or remote (-vr)")
 	fs.IntVar(&pace, "pace", 0, "Copy track pace (-c 1..15; 0 = array default)")
 	fs.BoolVar(&noCopy, "nocopy", false, "Pass -m nocopy (skip initial copy if volumes are pre-synced)")
-	fs.StringVar(&pvol, "pvol", "", "Primary LDEV ID on local array for dynamic device_grp registration")
-	fs.StringVar(&svol, "svol", "", "Secondary LDEV ID on remote array for dynamic device_grp registration")
+	fs.StringVar(&pvol, "pvol", "", "Primary LDEV ID on local array for dynamic registration")
+	fs.StringVar(&svol, "svol", "", "Secondary LDEV ID on remote array or 'auto'")
+	fs.BoolVar(&createSVOL, "create-svol", false, "Auto-create a matching-capacity remote S-VOL on -R sized to P-VOL blocks")
+	fs.IntVar(&svolPool, "svol-pool", -1, "DP pool on remote array for --create-svol (-1 = inherit P-VOL pool)")
+	fs.StringVar(&svolName, "svol-name", "", "Optional LDEV nickname to assign to the remote S-VOL")
+	fs.BoolVar(&svolDedupe, "svol-dedupe", false, "Enable deduplication (+ compression) on auto-created remote S-VOL")
+	fs.BoolVar(&svolCompression, "svol-compression", false, "Enable compression on auto-created remote S-VOL")
+	fs.StringVar(&svolSaving, "svol-saving", "", "Explicit capacity saving for remote S-VOL (disable|compression|deduplication_compression)")
+	fs.StringVar(&svolSavingMode, "svol-saving-mode", "", "Capacity saving mode for remote S-VOL (inline|post_process)")
+	fs.BoolVar(&svolDRS, "svol-drs", false, "Enable DRS on auto-created remote S-VOL")
 	fs.StringVar(&localDG, "local-dg", "", "Local device group name (default: <group>_P)")
 	fs.StringVar(&remoteDG, "remote-dg", "", "Remote device group name (default: <group>_S)")
 	fs.BoolVar(&createCopyGroup, "create-copy-group", false, "Create copy group on both local and remote arrays before paircreate")
-	fs.IntVar(&mirrorID, "mu", -1, "Optional MU# when creating copy group (-1 = omit)")
+	fs.IntVar(&mirrorID, "mu", -1, "Optional TrueCopy MU# 0..3 (-1 = auto-select lowest free MU#)")
+	fs.BoolVar(&skipMUCheck, "skip-mu-check", false, "Skip pre-flight MU# occupancy & capacity parity checks")
 	fs.BoolVar(&wait, "wait", false, "Wait for TrueCopy PAIR synchronization via pairevtwait")
-	fs.DurationVar(&waitTimeout, "wait-timeout", 30*time.Minute, "Max time to wait for PAIR when --wait is set")
+	fs.BoolVar(&split, "split", false, "Wait for PAIR and automatically split to PSUS")
+	fs.BoolVar(&svolRW, "svol-rw", false, "Pass -rw to pairsplit when --split is set (enable read/write on S-VOL)")
+	fs.BoolVar(&simplex, "simplex", false, "Wait for PAIR and automatically unpair (`pairsplit -S`) to SMPL")
+	fs.BoolVar(&updateHorcm, "update-horcm", false, "Update local/remote horcm<N>.conf and restart HORCM(s) as dsan001 before paircreate")
+	fs.StringVar(&horcmMode, "horcm-mode", cci.HorcmModeLDEVG, "HORCM config section mode when --update-horcm is set: ldevg or ldev")
+	fs.StringVar(&confDir, "conf-dir", horcm.DefaultConfDir, "Directory containing horcm<N>.conf files (when --update-horcm is set)")
+	fs.StringVar(&localConf, "local-conf", "", "Explicit path to local horcm<I>.conf (when --update-horcm is set)")
+	fs.StringVar(&remoteConf, "remote-conf", "", "Explicit path to remote horcm<R>.conf (when --update-horcm is set)")
+	fs.StringVar(&peerIP, "peer-ip", "", "Explicit HORCM_INST peer IP (auto-read from remote horcm<R>.conf if present locally)")
+	fs.StringVar(&peerService, "peer-service", "", "Explicit HORCM_INST peer port/service (auto-read from remote horcm<R>.conf if present locally)")
+	fs.StringVar(&horcmUser, "horcm-user", horcm.DefaultUser, "OS user owning horcm.conf and running HORCM restart")
+	fs.BoolVar(&noRestart, "no-restart", false, "With --update-horcm, edit horcm.conf without restarting HORCM daemons")
+	fs.DurationVar(&waitTimeout, "wait-timeout", 30*time.Minute, "Max time to wait for PAIR/PSUS/SMPL")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -153,13 +209,37 @@ EXAMPLES
 		NoCopy:          noCopy,
 		PVOL:            pvol,
 		SVOL:            svol,
+		CreateSVOL:      createSVOL,
+		SVOLPoolID:      svolPool,
+		SVOLName:        svolName,
+		SVOLDedupe:      svolDedupe,
+		SVOLCompression: svolCompression,
+		SVOLSaving:      svolSaving,
+		SVOLSavingMode:  svolSavingMode,
+		SVOLDRS:         svolDRS,
 		LocalDG:         localDG,
 		RemoteDG:        remoteDG,
 		CreateCopyGroup: createCopyGroup,
 		MirrorID:        muPtr,
+		SkipMUCheck:     skipMUCheck,
 		RemoteClient:    remoteClient,
 		Wait:            wait,
-		Timeout:         waitTimeout,
+		Split:           split,
+		SVOLReadWrite:   svolRW,
+		Simplex:         simplex,
+		HorcmSync: cci.HorcmSyncOptions{
+			Enabled:     updateHorcm,
+			Mode:        horcmMode,
+			ConfDir:     confDir,
+			LocalConf:   localConf,
+			RemoteConf:  remoteConf,
+			PeerIP:      peerIP,
+			PeerService: peerService,
+			User:        horcmUser,
+			NoRestart:   noRestart,
+			ProcRoot:    a.ProcRoot,
+		},
+		Timeout: waitTimeout,
 	})
 	if err != nil {
 		return err
@@ -182,23 +262,167 @@ EXAMPLES
 	if devOut == "" {
 		devOut = "(all)"
 	}
-	pvolOut := res.PVOL
-	if pvolOut == "" {
-		pvolOut = "-"
-	}
-	svolOut := res.SVOL
-	if svolOut == "" {
-		svolOut = "-"
-	}
 	return p.WriteTable(
-		[]string{"GROUP", "DEV", "FENCE", "DIR", "P-VOL", "S-VOL", "STATUS", "COPY%", "DURATION"},
+		[]string{"GROUP", "DEV", "MU#", "FENCE", "DIR", "P-VOL", "S-VOL", "STATUS", "COPY%", "DURATION"},
 		[][]string{{
 			res.Group,
 			devOut,
+			dashIfEmpty(res.MirrorID),
 			strings.ToUpper(res.Fence),
 			res.Direction,
-			pvolOut,
-			svolOut,
+			dashIfEmpty(res.PVOL),
+			dashIfEmpty(res.SVOL),
+			p.Badge(res.FinalStatus),
+			fmt.Sprintf("%d%%", res.CopyPct),
+			fmt.Sprintf("%dms", res.DurationMs),
+		}},
+	)
+}
+
+func (a *App) runPairSplit(ctx context.Context, g GlobalFlags, forceSimplex bool, args []string) error {
+	name := "pair split"
+	usage := `USAGE
+  vspctl pair split -I <instance> --group <name> [--dev <dev>] [--rw | --simplex | --quick-split] [flags]`
+	if forceSimplex {
+		name = "pair delete"
+		usage = `USAGE
+  vspctl pair delete -I <instance> --group <name> [--dev <dev>] [--mrcf] [flags]`
+	}
+	fs := a.newFlagSet(name, usage)
+	bindGlobalFlags(fs, &g)
+
+	var (
+		instFlag    intFlag
+		runUser     string
+		group       string
+		devName     string
+		svolRW      bool
+		quickSplit  bool
+		simplex     bool
+		mrcf        bool
+		wait        bool
+		waitTimeout time.Duration
+	)
+	bindInstanceFlag(fs, &instFlag)
+	fs.StringVar(&runUser, "user", "", "Optional OS user to run CCI commands as")
+	fs.StringVar(&group, "group", "", "Copy group or HORCM_LDEV group name (required)")
+	fs.StringVar(&group, "g", "", "Alias for --group")
+	fs.StringVar(&devName, "dev", "", "Optional specific pair/device name within --group")
+	fs.StringVar(&devName, "d", "", "Alias for --dev")
+	if !forceSimplex {
+		fs.BoolVar(&svolRW, "rw", false, "Enable S-VOL read/write access on split (-rw)")
+		fs.BoolVar(&quickSplit, "quick-split", false, "Use ShadowImage Quick Split (-fq quick; requires --mrcf)")
+		fs.BoolVar(&simplex, "simplex", false, "Delete/unpair to SMPL (-S) instead of suspending to PSUS")
+	}
+	fs.BoolVar(&mrcf, "mrcf", false, "Export HORCC_MRCF=1 (target ShadowImage instead of TrueCopy/UR)")
+	fs.BoolVar(&wait, "wait", true, "Wait for PSUS/SMPL via pairevtwait")
+	fs.DurationVar(&waitTimeout, "wait-timeout", 30*time.Minute, "Max time to wait for split/delete")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if group == "" && fs.NArg() > 0 {
+		group = fs.Arg(0)
+	}
+	inst, err := cci.ResolveInstance(instFlag.val, instFlag.set, a.envLookup)
+	if err != nil {
+		return err
+	}
+
+	client := a.newCCIClient(g, inst, runUser)
+	res, err := cci.SplitPair(ctx, client, cci.PairActionOptions{
+		Group:         group,
+		DevName:       devName,
+		MRCF:          mrcf,
+		SVOLReadWrite: svolRW,
+		QuickSplit:    quickSplit,
+		Simplex:       forceSimplex || simplex,
+		Wait:          wait,
+		Timeout:       waitTimeout,
+	})
+	if err != nil {
+		return err
+	}
+	return a.renderPairActionResult(g, res)
+}
+
+func (a *App) runPairResync(ctx context.Context, g GlobalFlags, args []string) error {
+	fs := a.newFlagSet("pair resync", `USAGE
+  vspctl pair resync -I <instance> --group <name> [--dev <dev>] [--pace <1..15>] [--swaps] [--wait] [flags]`)
+	bindGlobalFlags(fs, &g)
+
+	var (
+		instFlag    intFlag
+		runUser     string
+		group       string
+		devName     string
+		pace        int
+		swapResync  bool
+		mrcf        bool
+		wait        bool
+		waitTimeout time.Duration
+	)
+	bindInstanceFlag(fs, &instFlag)
+	fs.StringVar(&runUser, "user", "", "Optional OS user to run CCI commands as")
+	fs.StringVar(&group, "group", "", "Copy group or HORCM_LDEV group name (required)")
+	fs.StringVar(&group, "g", "", "Alias for --group")
+	fs.StringVar(&devName, "dev", "", "Optional specific pair/device name within --group")
+	fs.StringVar(&devName, "d", "", "Alias for --dev")
+	fs.IntVar(&pace, "pace", 0, "Copy pace (-c 1..15; 0 = array default)")
+	fs.BoolVar(&swapResync, "swaps", false, "TrueCopy swap-resync (-swaps) for failover/failback")
+	fs.BoolVar(&mrcf, "mrcf", false, "Export HORCC_MRCF=1 (target ShadowImage instead of TrueCopy/UR)")
+	fs.BoolVar(&wait, "wait", false, "Wait for PAIR via pairevtwait")
+	fs.DurationVar(&waitTimeout, "wait-timeout", 30*time.Minute, "Max time to wait for PAIR")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if group == "" && fs.NArg() > 0 {
+		group = fs.Arg(0)
+	}
+	inst, err := cci.ResolveInstance(instFlag.val, instFlag.set, a.envLookup)
+	if err != nil {
+		return err
+	}
+
+	client := a.newCCIClient(g, inst, runUser)
+	res, err := cci.ResyncPair(ctx, client, cci.PairActionOptions{
+		Group:      group,
+		DevName:    devName,
+		MRCF:       mrcf,
+		CopyPace:   pace,
+		SwapResync: swapResync,
+		Wait:       wait,
+		Timeout:    waitTimeout,
+	})
+	if err != nil {
+		return err
+	}
+	return a.renderPairActionResult(g, res)
+}
+
+func (a *App) renderPairActionResult(g GlobalFlags, res *cci.PairActionResult) error {
+	p := a.printer(g)
+	if p.Format == output.FormatJSON {
+		return p.WriteJSON(res)
+	}
+	if res.DryRun {
+		fmt.Fprintf(a.Stdout, "[%s] Planned pair %s commands:\n", p.Badge("DRY-RUN"), res.Action)
+		for _, cmd := range res.Commands {
+			fmt.Fprintf(a.Stdout, "  %s\n", cmd)
+		}
+		return nil
+	}
+	devOut := res.DevName
+	if devOut == "" {
+		devOut = "(all)"
+	}
+	return p.WriteTable(
+		[]string{"ACTION", "GROUP", "DEV", "STATUS", "COPY%", "DURATION"},
+		[][]string{{
+			res.Action,
+			res.Group,
+			devOut,
 			p.Badge(res.FinalStatus),
 			fmt.Sprintf("%d%%", res.CopyPct),
 			fmt.Sprintf("%dms", res.DurationMs),

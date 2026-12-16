@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/n8patty/vspctl/internal/cci"
 	"github.com/n8patty/vspctl/internal/execx"
 	"github.com/n8patty/vspctl/internal/horcm"
 )
@@ -289,5 +290,181 @@ func TestCLIPairCopyGroupAndDeviceGroup(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "ora_tc/vol01 -> ora_tc/prod_db_01") {
 		t.Errorf("unexpected horcm-conf rename output:\n%s", stdout.String())
+	}
+
+	// 7. TrueCopy --create-svol + --split + --svol-rw dry-run, plus standalone split/resync/delete.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"pair", "create",
+		"-I", "100", "-R", "200",
+		"--group", "ora_tc", "--dev", "vol01",
+		"--pvol", "0x1000", "--create-svol", "--svol-pool", "0",
+		"--svol-name", "ora_svol_01", "--svol-dedupe", "--svol-compression",
+		"--create-copy-group", "--fence", "data", "--split", "--svol-rw",
+		"--dry-run",
+	})
+	if code != 0 {
+		t.Fatalf("pair create --create-svol --split exited %d: stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{
+		"pairdisplay -d '<LOCAL_SERIAL>' 0x1000 0 -fcx -l -I100",
+		"raidcom add ldev -pool 0 -ldev_id auto -capacity '<PVOL_CAPACITY_BLK>' -capacity_saving deduplication_compression",
+		"pairsplit -g ora_tc -d vol01 -rw -I100",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("pair create --create-svol dry-run missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run(context.Background(), []string{"pair", "resync", "-I", "100", "--group", "ora_tc", "--swaps", "--dry-run"}); code != 0 {
+		t.Fatalf("pair resync exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "pairresync -g ora_tc -swaps -I100") {
+		t.Errorf("unexpected pair resync output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run(context.Background(), []string{"pair", "delete", "-I", "100", "--group", "ora_tc", "--dry-run"}); code != 0 {
+		t.Fatalf("pair delete exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "pairsplit -g ora_tc -S -I100") {
+		t.Errorf("unexpected pair delete output:\n%s", stdout.String())
+	}
+}
+
+func TestCLISnapshotWorkflow(t *testing.T) {
+	snapOut := `SnapShot_name    P/S    STAT  Serial#  LDEV#  MU#  P-LDEV#  PID  %    MODE  SPLT-TIME            TYPE    RETENTION(H)
+prod_imm_daily   P-VOL  PSUS  560123   1000   0    -        0    100  CS    2026-12-15 23:00:00  TI_ADV  168
+dev_daily        P-VOL  PSUS  560123   1001   0    2001     1    100  C     2026-12-15 18:00:00  TI      -
+`
+	mock := &execx.MockRunner{
+		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+			joined := strings.Join(spec.Args, " ")
+			if spec.Name == "raidcom" && strings.HasPrefix(joined, "get snapshot") {
+				return execx.Result{Stdout: snapOut}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Runner: mock,
+		Env:    func(string) string { return "" },
+	}
+
+	// 1. Immutable TIA snapshot create dry-run (multi-LDEV -> cascade + CTG + -retention 168).
+	code := app.Run(context.Background(), []string{
+		"snapshot", "create", "-I", "100",
+		"--ldev", "0x1000-0x1001", "--group", "prod_imm_daily",
+		"--immutable", "--retention", "7d", "--dry-run",
+	})
+	if code != 0 {
+		t.Fatalf("snapshot create exited %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{
+		"thin_image_advanced",
+		"<S-VOL-less>",
+		"168h (7d)",
+		"add snapshot -ldev_id 0x1000 -pool '<PVOL_DP_POOL>' -snapshotgroup prod_imm_daily -snap_mode cascade CTG",
+		"modify snapshot -snapshotgroup prod_imm_daily -snapshot_data split -retention 168",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("snapshot create dry-run missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// 2. List snapshots (table view + immutable filter JSON).
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "list", "-I", "100"})
+	if code != 0 {
+		t.Fatalf("snap list exited %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{"prod_imm_daily", "<S-VOL-less>", "IMMUTABLE", "168h (7d)", "dev_daily", "2001"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("snap list missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "list", "-I", "100", "--immutable-only", "--json"})
+	if code != 0 {
+		t.Fatalf("snap list --immutable-only --json exited %d: %s", code, stderr.String())
+	}
+	var parsed []cci.SnapshotPair
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil || len(parsed) != 1 || !parsed[0].Immutable {
+		t.Fatalf("expected 1 immutable snapshot in JSON, got err=%v items=%+v", err, parsed)
+	}
+
+	// 3. List snapshot groups.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "groups", "-I", "100"})
+	if code != 0 {
+		t.Fatalf("snap groups exited %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{"prod_imm_daily", "IMMUTABLE (1/1)", "168h (7d)", "PSUS:1", "dev_daily"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("snap groups missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// 4. Restore snapshot group.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "restore", "-I", "100", "--group", "prod_imm_daily", "--dry-run"})
+	if code != 0 {
+		t.Fatalf("snap restore exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "modify snapshot -snapshotgroup prod_imm_daily -snapshot_data restore") {
+		t.Errorf("unexpected snap restore dry-run output:\n%s", stdout.String())
+	}
+
+	// 5. Extend retention (retain).
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "retain", "-I", "100", "--group", "prod_imm_daily", "--retention", "30d", "--dry-run"})
+	if code != 0 {
+		t.Fatalf("snap retain exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "modify snapshot -snapshotgroup prod_imm_daily -snapshot_data renew_retention -retention 720") {
+		t.Errorf("unexpected snap retain dry-run output:\n%s", stdout.String())
+	}
+
+	// 6. Map with --create-svol and unmap dry-run.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "map", "-I", "100", "--ldev", "0x1000", "--mu", "0", "--create-svol", "--svol-name", "rec_vol", "--dry-run"})
+	if code != 0 {
+		t.Fatalf("snap map exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "map snapshot -ldev_id 0x1000 '<AUTO_SVOL_LDEV>' -mirror_id 0") {
+		t.Errorf("unexpected snap map dry-run output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "unmap", "-I", "100", "--ldev", "0x1000", "--mu", "0", "--dry-run"})
+	if code != 0 {
+		t.Fatalf("snap unmap exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "unmap snapshot -ldev_id 0x1000 -mirror_id 0") {
+		t.Errorf("unexpected snap unmap dry-run output:\n%s", stdout.String())
+	}
+
+	// 7. Delete fails fast on immutable snapshot!
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"snap", "delete", "-I", "100", "--group", "prod_imm_daily"})
+	if code == 0 || !strings.Contains(stderr.String(), "168h remaining") {
+		t.Fatalf("expected non-zero exit with remaining retention error, got code=%d stderr=%s", code, stderr.String())
 	}
 }

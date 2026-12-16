@@ -328,9 +328,9 @@ func Render(c Config) (string, error) {
 
 	if len(c.LDEVGs) > 0 {
 		b.WriteString("\nHORCM_LDEVG\n")
-		b.WriteString("#dev_group\tSerial#\tGroup_Name\n")
+		b.WriteString("#copy_group\tldev_group\tSerial#\n")
 		for _, g := range c.LDEVGs {
-			b.WriteString(fmt.Sprintf("%s\t%s\t%s\n", g.DevGroup, g.Serial, g.GroupName))
+			b.WriteString(fmt.Sprintf("%s\t%s\t%s\n", g.DevGroup, g.GroupName, g.Serial))
 		}
 	}
 
@@ -449,8 +449,8 @@ func Parse(r io.Reader, instance int, path string) (Config, error) {
 			if len(fields) >= 3 {
 				cfg.LDEVGs = append(cfg.LDEVGs, LDEVGroupEntry{
 					DevGroup:  fields[0],
-					Serial:    fields[1],
-					GroupName: fields[2],
+					GroupName: fields[1],
+					Serial:    fields[2],
 				})
 			}
 
@@ -662,4 +662,258 @@ func replaceSecondToken(line, oldTok, newTok string) string {
 		return line[:i] + newTok + line[i+len(oldTok):]
 	}
 	return line
+}
+
+// UpsertEntriesOptions specifies entries to idempotently add/update inside an
+// existing horcm<N>.conf file without disturbing comments or unrelated sections.
+type UpsertEntriesOptions struct {
+	LDEVs  []LDEVEntry
+	LDEVGs []LDEVGroupEntry
+	Insts  []InstEntry
+}
+
+// UpsertEntriesInFile idempotently inserts or updates HORCM_LDEV, HORCM_LDEVG,
+// and HORCM_INST entries in path while preserving existing comments, layout,
+// permissions, and owner (defaults to existing file owner or ownerUser).
+// Returns changed=false if all entries already exist identically.
+func UpsertEntriesInFile(path string, opts UpsertEntriesOptions, ownerUser string, dryRun bool) (changed bool, updated string, err error) {
+	// Validate all tokens against whitespace/newline injection before reading or modifying.
+	for _, e := range opts.LDEVs {
+		if e.DevGroup == "" || e.DevName == "" || e.Serial == "" || e.LDEVID == "" {
+			return false, "", fmt.Errorf("incomplete HORCM_LDEV entry: %+v", e)
+		}
+		if containsWhitespace(e.DevGroup) || containsWhitespace(e.DevName) || containsWhitespace(e.Serial) || containsWhitespace(e.LDEVID) || containsWhitespace(e.MirrorID) {
+			return false, "", fmt.Errorf("HORCM_LDEV entry must not contain whitespace: %+v", e)
+		}
+	}
+	for _, g := range opts.LDEVGs {
+		if g.DevGroup == "" || g.GroupName == "" || g.Serial == "" {
+			return false, "", fmt.Errorf("incomplete HORCM_LDEVG entry: %+v", g)
+		}
+		if containsWhitespace(g.DevGroup) || containsWhitespace(g.GroupName) || containsWhitespace(g.Serial) {
+			return false, "", fmt.Errorf("HORCM_LDEVG entry must not contain whitespace: %+v", g)
+		}
+	}
+	for _, inst := range opts.Insts {
+		if inst.DevGroup == "" || inst.IPAddress == "" || inst.Service == "" {
+			return false, "", fmt.Errorf("incomplete HORCM_INST entry: %+v", inst)
+		}
+		if containsWhitespace(inst.DevGroup) || containsWhitespace(inst.IPAddress) || containsWhitespace(inst.Service) {
+			return false, "", fmt.Errorf("HORCM_INST entry must not contain whitespace: %+v", inst)
+		}
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	existing, err := Parse(strings.NewReader(string(raw)), -1, path)
+	if err != nil {
+		return false, "", err
+	}
+
+	// Determine which entries actually need to be added (idempotent skip if already present).
+	var newLDEVs []string
+	for _, want := range opts.LDEVs {
+		dup := false
+		for _, cur := range existing.LDEVs {
+			if cur.DevGroup == want.DevGroup && cur.DevName == want.DevName && cur.Serial == want.Serial &&
+				strings.EqualFold(cur.LDEVID, want.LDEVID) && cur.MirrorID == want.MirrorID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			if want.MirrorID != "" {
+				newLDEVs = append(newLDEVs, fmt.Sprintf("%s\t%s\t%s\t%s\t%s", want.DevGroup, want.DevName, want.Serial, want.LDEVID, want.MirrorID))
+			} else {
+				newLDEVs = append(newLDEVs, fmt.Sprintf("%s\t%s\t%s\t%s", want.DevGroup, want.DevName, want.Serial, want.LDEVID))
+			}
+		}
+	}
+
+	var newLDEVGs []string
+	for _, want := range opts.LDEVGs {
+		dup := false
+		for _, cur := range existing.LDEVGs {
+			if cur.DevGroup == want.DevGroup && cur.GroupName == want.GroupName && cur.Serial == want.Serial {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			newLDEVGs = append(newLDEVGs, fmt.Sprintf("%s\t%s\t%s", want.DevGroup, want.GroupName, want.Serial))
+		}
+	}
+
+	var newInsts []string
+	for _, want := range opts.Insts {
+		dup := false
+		for _, cur := range existing.Insts {
+			if cur.DevGroup == want.DevGroup && cur.IPAddress == want.IPAddress && cur.Service == want.Service {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			newInsts = append(newInsts, fmt.Sprintf("%s\t%s\t%s", want.DevGroup, want.IPAddress, want.Service))
+		}
+	}
+
+	if len(newLDEVs) == 0 && len(newLDEVGs) == 0 && len(newInsts) == 0 {
+		return false, string(raw), nil
+	}
+
+	content := string(raw)
+	if len(newLDEVs) > 0 {
+		content = appendLinesToSection(content, "HORCM_LDEV", "#dev_group\tdev_name\tSerial#\tCU:LDEV(LDEV#)\tMU#", newLDEVs)
+	}
+	if len(newLDEVGs) > 0 {
+		content = appendLinesToSection(content, "HORCM_LDEVG", "#copy_group\tldev_group\tSerial#", newLDEVGs)
+	}
+	if len(newInsts) > 0 {
+		content = appendLinesToSection(content, "HORCM_INST", "#dev_group\tip_address\tservice", newInsts)
+	}
+
+	if !dryRun {
+		owner := ownerUser
+		if owner == "" {
+			owner = fileOwnerName(info)
+		}
+		if err := WriteAtomic(path, content, info.Mode().Perm(), owner, ""); err != nil {
+			return false, "", err
+		}
+	}
+	return true, content, nil
+}
+
+// RemoveGroupEntriesInFile removes all HORCM_LDEV, HORCM_LDEVG, and HORCM_INST
+// rows belonging to group from path while preserving all other entries and comments.
+func RemoveGroupEntriesInFile(path, group, ownerUser string, dryRun bool) (changed bool, updated string, err error) {
+	if strings.TrimSpace(group) == "" {
+		return false, "", fmt.Errorf("group is required")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	lines := strings.Split(string(raw), "\n")
+	out := make([]string, 0, len(lines))
+	var section string
+	removed := 0
+
+	for _, line := range lines {
+		code := line
+		if idx := strings.IndexByte(code, '#'); idx >= 0 {
+			code = code[:idx]
+		}
+		trimmed := strings.TrimSpace(code)
+		if trimmed != "" {
+			fields := strings.Fields(trimmed)
+			if len(fields) == 1 && strings.HasPrefix(fields[0], "HORCM_") {
+				section = fields[0]
+			} else if (section == "HORCM_LDEV" || section == "HORCM_DEV" || section == "HORCM_LDEVG" || section == "HORCM_INST" || section == "HORCM_INSTP") &&
+				len(fields) >= 3 && fields[0] == group {
+				removed++
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+
+	if removed == 0 {
+		return false, string(raw), nil
+	}
+	newContent := strings.Join(out, "\n")
+	if !dryRun {
+		owner := ownerUser
+		if owner == "" {
+			owner = fileOwnerName(info)
+		}
+		if err := WriteAtomic(path, newContent, info.Mode().Perm(), owner, ""); err != nil {
+			return false, "", err
+		}
+	}
+	return true, newContent, nil
+}
+
+// appendLinesToSection appends newLines right after the last non-blank entry of
+// sectionName, or appends a new section at the end of content if not present.
+func appendLinesToSection(content, sectionName, headerComment string, newLines []string) string {
+	hadTrailingNL := strings.HasSuffix(content, "\n")
+	trimmedContent := strings.TrimSuffix(content, "\n")
+	lines := strings.Split(trimmedContent, "\n")
+
+	secStart := -1
+	insertAfter := -1
+	inSection := false
+
+	for i, line := range lines {
+		code := line
+		if idx := strings.IndexByte(code, '#'); idx >= 0 {
+			code = code[:idx]
+		}
+		t := strings.TrimSpace(code)
+		if t == "" {
+			continue
+		}
+		fields := strings.Fields(t)
+		if len(fields) == 1 && strings.HasPrefix(fields[0], "HORCM_") {
+			if fields[0] == sectionName {
+				secStart = i
+				insertAfter = i
+				inSection = true
+				continue
+			}
+			if inSection {
+				break
+			}
+		} else if inSection {
+			insertAfter = i
+		}
+	}
+
+	if secStart >= 0 {
+		// Also advance past an immediate header comment line if section had no data rows yet.
+		if insertAfter == secStart && insertAfter+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[insertAfter+1]), "#") {
+			insertAfter++
+		}
+		out := make([]string, 0, len(lines)+len(newLines))
+		out = append(out, lines[:insertAfter+1]...)
+		out = append(out, newLines...)
+		out = append(out, lines[insertAfter+1:]...)
+		res := strings.Join(out, "\n")
+		if hadTrailingNL {
+			res += "\n"
+		}
+		return res
+	}
+
+	// Section does not exist yet: append cleanly at end of file.
+	var b strings.Builder
+	b.WriteString(trimmedContent)
+	if trimmedContent != "" {
+		b.WriteString("\n\n")
+	}
+	b.WriteString(sectionName)
+	b.WriteByte('\n')
+	if headerComment != "" {
+		b.WriteString(headerComment)
+		b.WriteByte('\n')
+	}
+	for _, nl := range newLines {
+		b.WriteString(nl)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

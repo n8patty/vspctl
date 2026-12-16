@@ -131,6 +131,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "clone":
 		// Convenient top-level alias for `vspctl ldev clone`.
 		runErr = a.runLDEVClone(ctx, g, subArgs)
+	case "snapshot", "snap", "snapshots":
+		runErr = a.runSnapshot(ctx, g, subArgs)
 	case "pair", "pairs", "tc":
 		runErr = a.runPair(ctx, g, subArgs)
 	case "copygroup", "copy-group", "copy_grp", "cg":
@@ -173,7 +175,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 func (a *App) runVersion(g GlobalFlags) error {
 	r := a.runner(g)
-	bins := []string{"raidcom", "horcmstart.sh", "horcmshutdown.sh", "paircreate", "pairsplit", "pairevtwait", "pairdisplay", "raidqry"}
+	bins := []string{"raidcom", "horcmstart.sh", "horcmshutdown.sh", "paircreate", "pairsplit", "pairresync", "pairevtwait", "pairdisplay", "raidqry"}
 	found := make(map[string]string, len(bins))
 	for _, b := range bins {
 		if p, err := r.LookPath(b); err == nil {
@@ -227,9 +229,23 @@ COMMANDS
 
   clone       Shortcut for "vspctl ldev clone"
 
+  snapshot    Manage Thin Image Advanced & immutable Safe Snap snapshots [aliases: snap, snapshots]
+    create      Take a TIA S-VOL-less or immutable Safe Snap snapshot (--immutable / --retention)
+    list        List snapshots with TIA & Safe Snap retention details (concurrent multi-LDEV)
+    groups      Summarize all snapshot groups (counts, immutability, max retention)
+    restore     Restore P-VOL(s) from a split (PSUS) snapshot or snapshot group
+    retain      Lock or extend Safe Snap immutable retention period (hours/days/weeks)
+    resync      Resynchronize a non-immutable snapshot back to PAIR
+    map         Attach an S-VOL (or auto-create DRS S-VOL) to a TIA S-VOL-less snapshot
+    unmap       Detach an S-VOL from a snapshot
+    delete      Delete a snapshot or snapshot group (fails fast if immutable)
+
   pair        Manage TrueCopy & replication pairs [aliases: pairs, tc]
-    create      Create a TrueCopy pair (existing group or full dynamic PVOL/SVOL setup)
+    create      Create a TrueCopy pair (auto-create remote S-VOL, MU# checks, optional --split)
     list        View pairs for a group, LDEV, or all groups concurrently
+    split       Suspend/split a pair to PSUS (or --simplex to SMPL)
+    resync      Resynchronize a suspended pair back to PAIR (supports --swaps)
+    delete      Delete/unpair a replication pair to SMPL
     rename      Rename a pair in array device group(s) (lockstep) or horcm.conf
 
   copygroup   Manage array copy groups [aliases: cg, copy-group]
@@ -269,6 +285,9 @@ EXAMPLES
   # Clone and split LDEV 0x1000 onto an auto-created matching target volume
   vspctl ldev clone -I 100 --source 0x1000 --create-target --snap-pool 1 \
     --target-name prod_db_01_clone --full-clone
+
+  # Take a 7-day immutable Thin Image Advanced (S-VOL-less) snapshot of 0x1000
+  vspctl snapshot create -I 100 --ldev 0x1000 --group prod_imm_daily --immutable --retention 7d
 
 Run "vspctl <command> --help" or "vspctl <command> <subcommand> --help" for details.
 `)

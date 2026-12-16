@@ -170,7 +170,9 @@ func (p *Printer) Badge(status string) string {
 	switch strings.ToUpper(status) {
 	case "RUNNING", "OK", "NORMAL", "NML", "PAIR", "PSUS", "SMPL", "CREATED", "CLONED", "SPLIT", "ONLINE":
 		return "\x1b[32m" + status + "\x1b[0m"
-	case "STOPPED", "WARN", "WARNING", "COPY", "PDUB", "SMP", "DRY-RUN":
+	case "IMMUTABLE", "LOCKED":
+		return "\x1b[36m" + status + "\x1b[0m"
+	case "STOPPED", "WARN", "WARNING", "COPY", "PDUB", "SMP", "SMPP", "DRY-RUN", "RESTORE_STARTED":
 		return "\x1b[33m" + status + "\x1b[0m"
 	case "ORPHANED", "INVALID", "ERROR", "FAILED", "PSUE", "BLK", "OFFLINE", "CONFLICT":
 		return "\x1b[31m" + status + "\x1b[0m"

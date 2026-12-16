@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/n8patty/vspctl/internal/cci"
+	"github.com/n8patty/vspctl/internal/horcm"
 	"github.com/n8patty/vspctl/internal/ldevid"
 	"github.com/n8patty/vspctl/internal/output"
 )
@@ -377,6 +378,12 @@ EXAMPLES
 		copyPace      int
 		quickSplit    bool
 		cleanupGroups bool
+		updateHorcm   bool
+		horcmMode     string
+		confDir       string
+		horcmConf     string
+		horcmUser     string
+		noRestart     bool
 		simplex       bool
 		wait          bool
 		cloneTimeout  time.Duration
@@ -403,6 +410,12 @@ EXAMPLES
 	fs.IntVar(&copyPace, "pace", 3, "ShadowImage copy pace (-c 1..15) [SI]")
 	fs.BoolVar(&quickSplit, "quick-split", false, "ShadowImage quick split (-fq quick) without waiting for full PAIR sync [SI]")
 	fs.BoolVar(&cleanupGroups, "cleanup-groups", false, "Delete temporary copy/device groups after --simplex unpair [SI]")
+	fs.BoolVar(&updateHorcm, "update-horcm", false, "Update horcm<I>.conf and restart HORCM as dsan001 before paircreate (and clean up on --simplex) [SI]")
+	fs.StringVar(&horcmMode, "horcm-mode", cci.HorcmModeLDEVG, "HORCM config section mode when --update-horcm is set: ldevg or ldev [SI]")
+	fs.StringVar(&confDir, "conf-dir", horcm.DefaultConfDir, "Directory containing horcm<I>.conf (when --update-horcm is set) [SI]")
+	fs.StringVar(&horcmConf, "horcm-conf", "", "Explicit path to horcm<I>.conf (when --update-horcm is set) [SI]")
+	fs.StringVar(&horcmUser, "horcm-user", horcm.DefaultUser, "OS user owning horcm.conf and running HORCM restart [SI]")
+	fs.BoolVar(&noRestart, "no-restart", false, "With --update-horcm, edit horcm.conf without restarting HORCM daemon [SI]")
 	fs.BoolVar(&simplex, "simplex", false, "Unpair/delete pair after split so target is an independent SMPL volume")
 	fs.BoolVar(&simplex, "unpair", false, "Alias for --simplex")
 	fs.BoolVar(&wait, "wait", true, "Wait until split/clone reaches steady state")
@@ -448,10 +461,19 @@ EXAMPLES
 		CopyPace:      copyPace,
 		QuickSplit:    quickSplit,
 		CleanupGroups: cleanupGroups,
-		Simplex:       simplex,
-		Wait:          wait,
-		Timeout:       cloneTimeout,
-		OnProgress:    progressFn,
+		HorcmSync: cci.HorcmSyncOptions{
+			Enabled:   updateHorcm,
+			Mode:      horcmMode,
+			ConfDir:   confDir,
+			LocalConf: horcmConf,
+			User:      horcmUser,
+			NoRestart: noRestart,
+			ProcRoot:  a.ProcRoot,
+		},
+		Simplex:    simplex,
+		Wait:       wait,
+		Timeout:    cloneTimeout,
+		OnProgress: progressFn,
 	})
 	if err != nil {
 		return err

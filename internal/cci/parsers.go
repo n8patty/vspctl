@@ -77,19 +77,36 @@ type PoolInfo struct {
 	DedupeEnabled string `json:"dedupe_enabled,omitempty"`
 }
 
-// SnapshotPair represents a parsed row from `raidcom get snapshot -fx`.
+// SnapshotPair represents a parsed row from `raidcom get snapshot -fx` (with or without `-key detail`).
 type SnapshotPair struct {
-	Group      string `json:"group"`
-	Role       string `json:"role"`   // P-VOL or S-VOL
-	Status     string `json:"status"` // PAIR, PSUS, COPY, PSUE, SMPL, etc.
-	Serial     string `json:"serial"`
-	LDEV       string `json:"ldev"`
-	MirrorID   string `json:"mirror_id"`
-	PairedLDEV string `json:"paired_ldev"`
-	PoolID     string `json:"pool_id"`
-	CopyPct    int    `json:"copy_pct"`
-	Mode       string `json:"mode,omitempty"`
-	SplitTime  string `json:"split_time,omitempty"`
+	Group          string `json:"group"`
+	Role           string `json:"role"`   // P-VOL or S-VOL
+	Status         string `json:"status"` // PAIR, PSUS, COPY, PSUE, SMPL, SMPP, etc.
+	Serial         string `json:"serial"`
+	LDEV           string `json:"ldev"`
+	MirrorID       string `json:"mirror_id"`
+	PairedLDEV     string `json:"paired_ldev"`
+	SVOLless       bool   `json:"svol_less,omitempty"`
+	PoolID         string `json:"pool_id"`
+	CopyPct        int    `json:"copy_pct"`
+	Mode           string `json:"mode,omitempty"`
+	SplitTime      string `json:"split_time,omitempty"`
+	Type           string `json:"type,omitempty"`
+	RetentionHours int    `json:"retention_hours,omitempty"`
+	RetentionRaw   string `json:"retention,omitempty"`
+	Immutable      bool   `json:"immutable,omitempty"`
+}
+
+// SnapshotGroupSummary aggregates snapshot metrics per snapshot group.
+type SnapshotGroupSummary struct {
+	Group             string         `json:"group"`
+	SnapshotCount     int            `json:"snapshot_count"`
+	PVOLCount         int            `json:"pvol_count"`
+	ImmutableCount    int            `json:"immutable_count"`
+	MaxRetentionHours int            `json:"max_retention_hours,omitempty"`
+	Pools             []string       `json:"pools,omitempty"`
+	Statuses          map[string]int `json:"statuses"`
+	LatestSplitTime   string         `json:"latest_split_time,omitempty"`
 }
 
 // PairInfo represents a parsed row from `pairdisplay -fx` / `pairdisplay -fcx`.
@@ -464,11 +481,14 @@ func ParsePoolOutput(stdout string) ([]PoolInfo, error) {
 	return pools, nil
 }
 
-// ParseSnapshotOutput parses `raidcom get snapshot -fx` rows.
-// Expected format:
-// SnapShot_name  P/S    STAT  Serial#  LDEV#  MU#  P-LDEV#  PID  %    MODE  SPLT-TIME
+// ParseSnapshotOutput parses `raidcom get snapshot -fx` and `-key detail -fx` rows.
+// Supports both standard headers:
+//   SnapShot_name  P/S  STAT  Serial#  LDEV#  MU#  P-LDEV#  PID  %  MODE  SPLT-TIME
+// and Thin Image Advanced `-key detail` headers with TYPE / RETENTION(H) / R_TIME columns.
 func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 	var pairs []SnapshotPair
+	headerIdx := map[string]int{}
+
 	scanner := bufio.NewScanner(strings.NewReader(stdout))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -480,35 +500,102 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 			continue
 		}
 		if strings.EqualFold(fields[0], "SnapShot_name") || strings.EqualFold(fields[0], "Snapshot_name") {
+			headerIdx = make(map[string]int, len(fields))
+			for i, h := range fields {
+				headerIdx[strings.ToUpper(h)] = i
+			}
 			continue
 		}
-		pct := 0
-		if len(fields) >= 9 && fields[8] != "-" {
-			pct, _ = strconv.Atoi(fields[8])
+
+		// Normalize 2-token SPLT-TIME (e.g. "2026-12-15 23:00:00") so columns
+		// appearing after SPLT-TIME (such as TYPE or RETENTION(H)) remain aligned.
+		if len(headerIdx) > 0 && len(fields) > len(headerIdx) {
+			if spltIdx, ok := headerIdx["SPLT-TIME"]; ok && spltIdx < len(fields) {
+				if spltIdx == len(headerIdx)-1 {
+					fields[spltIdx] = strings.Join(fields[spltIdx:], " ")
+					fields = fields[:spltIdx+1]
+				} else if spltIdx+1 < len(fields) && (len(fields) == len(headerIdx)+1 || strings.Contains(fields[spltIdx+1], ":")) {
+					fields[spltIdx] = fields[spltIdx] + " " + fields[spltIdx+1]
+					fields = append(fields[:spltIdx+1], fields[spltIdx+2:]...)
+				}
+			}
 		}
-		mode := ""
-		if len(fields) >= 10 {
-			mode = fields[9]
+
+		getField := func(fallback int, names ...string) string {
+			if len(headerIdx) > 0 {
+				for _, n := range names {
+					if idx, ok := headerIdx[n]; ok && idx < len(fields) {
+						return fields[idx]
+					}
+				}
+				return ""
+			}
+			if fallback >= 0 && fallback < len(fields) {
+				return fields[fallback]
+			}
+			return ""
 		}
-		splitTime := ""
-		if len(fields) >= 11 {
-			splitTime = strings.Join(fields[10:], " ")
+
+		p := SnapshotPair{
+			Group:      getField(0, "SNAPSHOT_NAME"),
+			Role:       getField(1, "P/S"),
+			Status:     getField(2, "STAT", "STATUS"),
+			Serial:     getField(3, "SERIAL#"),
+			LDEV:       getField(4, "LDEV#", "LDEV"),
+			MirrorID:   getField(5, "MU#"),
+			PairedLDEV: getField(6, "P-LDEV#", "S-LDEV#"),
+			PoolID:     getField(7, "PID", "POOL#"),
+			Mode:       getField(9, "MODE"),
+			Type:       getField(-1, "TYPE", "SNAP_TYPE", "ATTR"),
 		}
-		pairs = append(pairs, SnapshotPair{
-			Group:      fields[0],
-			Role:       fields[1],
-			Status:     fields[2],
-			Serial:     fields[3],
-			LDEV:       fields[4],
-			MirrorID:   fields[5],
-			PairedLDEV: fields[6],
-			PoolID:     fields[7],
-			CopyPct:    pct,
-			Mode:       mode,
-			SplitTime:  splitTime,
-		})
+		if p.Group == "" {
+			p.Group = fields[0]
+		}
+		if p.PairedLDEV == "" || p.PairedLDEV == "-" || strings.Trim(p.PairedLDEV, "-") == "" {
+			p.SVOLless = true
+			if p.PairedLDEV == "" {
+				p.PairedLDEV = "-"
+			}
+		}
+
+		pctStr := getField(8, "%", "RATE(%)")
+		if pctStr != "" && pctStr != "-" {
+			p.CopyPct, _ = strconv.Atoi(pctStr)
+		}
+
+		if idx, ok := headerIdx["SPLT-TIME"]; ok && idx < len(fields) {
+			p.SplitTime = fields[idx]
+		} else if len(headerIdx) == 0 && len(fields) >= 11 {
+			p.SplitTime = strings.Join(fields[10:], " ")
+		}
+
+		retStr := getField(-1, "RETENTION(H)", "RETENTION", "R_TIME", "R_TIME(H)", "RM_TIME", "RETENTION_TIME")
+		if retStr != "" && retStr != "-" && !strings.EqualFold(retStr, "NONE") {
+			p.RetentionRaw = retStr
+			if hrs, err := parseRetentionValue(retStr); err == nil && hrs > 0 {
+				p.RetentionHours = hrs
+				p.Immutable = true
+			} else if strings.Trim(retStr, "-0") != "" {
+				p.Immutable = true
+			}
+		}
+		// In Hitachi CCI `raidcom get snapshot -key detail`, MODE containing 'S'
+		// also indicates active Safe Snap snapshot data retention.
+		if p.Mode != "" && p.Mode != "-" && strings.Contains(strings.ToUpper(p.Mode), "S") {
+			p.Immutable = true
+		}
+
+		pairs = append(pairs, p)
 	}
 	return pairs, scanner.Err()
+}
+
+func parseRetentionValue(raw string) (int, error) {
+	s := strings.TrimSpace(strings.ToUpper(raw))
+	s = strings.TrimSuffix(s, "H")
+	s = strings.TrimSuffix(s, "HR")
+	s = strings.TrimSuffix(s, "HRS")
+	return strconv.Atoi(strings.TrimSpace(s))
 }
 
 // ParsePairDisplayOutput parses `pairdisplay -fx` / `-fcx` / `-CLI` rows across

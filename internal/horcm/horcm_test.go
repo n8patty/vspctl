@@ -361,6 +361,81 @@ ora_tc	vol02	560123	10:0B
 	}
 }
 
+func TestUpsertAndRemoveHorcmEntries(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "horcm100.conf")
+	base := `# Production HORCM 100
+HORCM_MON
+10.1.1.10 11100 1000 3000
+
+HORCM_CMD
+\\.\IPCMD-10.20.30.40-31001
+`
+	if err := os.WriteFile(path, []byte(base), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	curUser, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := UpsertEntriesOptions{
+		LDEVGs: []LDEVGroupEntry{{DevGroup: "ora_tc", GroupName: "ora_tc_P", Serial: "560123"}},
+		Insts:  []InstEntry{{DevGroup: "ora_tc", IPAddress: "10.1.1.20", Service: "11200"}},
+	}
+
+	// First upsert adds both sections cleanly.
+	changed, _, err := UpsertEntriesInFile(path, opts, curUser.Username, false)
+	if err != nil || !changed {
+		t.Fatalf("first UpsertEntriesInFile = (changed=%v, err=%v), want true, nil", changed, err)
+	}
+
+	// Second identical upsert must be idempotent (changed == false).
+	changed, _, err = UpsertEntriesInFile(path, opts, curUser.Username, false)
+	if err != nil || changed {
+		t.Fatalf("second UpsertEntriesInFile = (changed=%v, err=%v), want false, nil", changed, err)
+	}
+
+	// Parse back and verify exact HORCM_LDEVG column order: copy_group, ldev_group, Serial#.
+	parsed, err := ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+	if len(parsed.LDEVGs) != 1 || parsed.LDEVGs[0].DevGroup != "ora_tc" ||
+		parsed.LDEVGs[0].GroupName != "ora_tc_P" || parsed.LDEVGs[0].Serial != "560123" {
+		t.Errorf("unexpected parsed LDEVGs: %+v", parsed.LDEVGs)
+	}
+	if len(parsed.Insts) != 1 || parsed.Insts[0].IPAddress != "10.1.1.20" || parsed.Insts[0].Service != "11200" {
+		t.Errorf("unexpected parsed Insts: %+v", parsed.Insts)
+	}
+
+	// Appending a second group inserts into existing sections without duplicating headers.
+	opts2 := UpsertEntriesOptions{
+		LDEVGs: []LDEVGroupEntry{{DevGroup: "app_tc", GroupName: "app_tc_P", Serial: "560123"}},
+		Insts:  []InstEntry{{DevGroup: "app_tc", IPAddress: "10.1.1.20", Service: "11200"}},
+	}
+	changed, content2, err := UpsertEntriesInFile(path, opts2, curUser.Username, false)
+	if err != nil || !changed {
+		t.Fatalf("second group upsert failed: changed=%v err=%v", changed, err)
+	}
+	if strings.Count(content2, "HORCM_LDEVG") != 1 || strings.Count(content2, "HORCM_INST") != 1 {
+		t.Errorf("duplicate section headers created:\n%s", content2)
+	}
+
+	// Remove ora_tc leaves app_tc intact.
+	removed, _, err := RemoveGroupEntriesInFile(path, "ora_tc", curUser.Username, false)
+	if err != nil || !removed {
+		t.Fatalf("RemoveGroupEntriesInFile failed: removed=%v err=%v", removed, err)
+	}
+	after, err := ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.LDEVGs) != 1 || after.LDEVGs[0].DevGroup != "app_tc" || len(after.Insts) != 1 || after.Insts[0].DevGroup != "app_tc" {
+		t.Errorf("unexpected state after removing ora_tc: LDEVGs=%+v Insts=%+v", after.LDEVGs, after.Insts)
+	}
+}
+
 func BenchmarkAudit100Configs500Procs(b *testing.B) {
 	tmp := b.TempDir()
 	confDir := filepath.Join(tmp, "etc")

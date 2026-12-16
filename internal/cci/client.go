@@ -103,9 +103,15 @@ func MergePlannedCommands(clients ...*Client) []string {
 }
 
 func (c *Client) recordPlanned(spec execx.CommandSpec) {
+	c.RecordDryRunNote(spec.FormatCommand())
+}
+
+// RecordDryRunNote appends a chronological preview line (e.g. a horcm.conf edit
+// or HORCM restart command) into the client's dry-run command log.
+func (c *Client) RecordDryRunNote(line string) {
 	seq := globalPlanSeq.Add(1)
 	c.mu.Lock()
-	c.plannedCommands = append(c.plannedCommands, plannedEntry{seq: seq, cmd: spec.FormatCommand()})
+	c.plannedCommands = append(c.plannedCommands, plannedEntry{seq: seq, cmd: line})
 	c.mu.Unlock()
 }
 

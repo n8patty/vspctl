@@ -248,6 +248,22 @@ func Stop(ctx context.Context, runner execx.Runner, opts LifecycleOptions) []Lif
 	return results
 }
 
+// Restart stops and starts one or more HORCM instances as User (default dsan001).
+// Stop errors on already-stopped instances are tolerated; start errors are returned.
+func Restart(ctx context.Context, runner execx.Runner, opts LifecycleOptions) ([]LifecycleResult, error) {
+	stopRes := Stop(ctx, runner, opts)
+	startRes := Start(ctx, runner, opts)
+	all := make([]LifecycleResult, 0, len(stopRes)+len(startRes))
+	all = append(all, stopRes...)
+	all = append(all, startRes...)
+	for _, sr := range startRes {
+		if !sr.Success {
+			return all, fmt.Errorf("failed to restart HORCM instance %d as %s: %s", sr.Instance, sr.User, sr.Error)
+		}
+	}
+	return all, nil
+}
+
 func buildStartSpec(instance int, confPath, runUser string, execAs execx.ExecAsMode) execx.CommandSpec {
 	return execx.CommandSpec{
 		Name:   "horcmstart.sh",

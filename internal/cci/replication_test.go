@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,7 +86,13 @@ ora_dg_p   vol02     0x100b 560123
 func TestCreateTrueCopyPairDynamicAndWait(t *testing.T) {
 	mock := &execx.MockRunner{
 		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
-			if spec.Name == "pairdisplay" {
+			joined := strings.Join(spec.Args, " ")
+			switch {
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+				return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+			case spec.Name == "pairdisplay" && strings.HasPrefix(joined, "-d "):
+				return execx.Result{Stdout: "LDEV 1000(L) (CL1-A,0,0) 560123 1000..SMPL ---- ------ - ---- -\n"}, nil
+			case spec.Name == "pairdisplay":
 				return execx.Result{
 					Stdout: "Group PairVol(L/R) (Port#,TID,LU),Seq#,LDEV#.P/S,Status,Fence,%,P-LDEV# M\nora_tc vol01(L) (CL1-A,0,0) 560123 1000..P-VOL PAIR DATA 100 2000 -\n",
 				}, nil
@@ -115,19 +122,20 @@ func TestCreateTrueCopyPairDynamicAndWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTrueCopyPair failed: %v", err)
 	}
-	if !res.RegisteredDGs || !res.CreatedCopyGrp || res.FinalStatus != "PAIR" || res.CopyPct != 100 {
+	if !res.RegisteredDGs || !res.CreatedCopyGrp || res.FinalStatus != "PAIR" || res.CopyPct != 100 || res.MirrorID != "0" {
 		t.Fatalf("unexpected TrueCopyCreateResult: %+v", res)
 	}
 
-	calls := mock.RecordedCalls()
-	if len(calls) != 7 {
-		t.Fatalf("expected 7 CCI calls (2 device_grp + 2 copy_grp + paircreate + pairevtwait + pairdisplay), got %d", len(calls))
+	var pc *execx.CommandSpec
+	for i := range mock.RecordedCalls() {
+		c := mock.RecordedCalls()[i]
+		if c.Name == "paircreate" {
+			pc = &c
+			break
+		}
 	}
-
-	// Verify TrueCopy paircreate does NOT export HORCC_MRCF=1 (that's ShadowImage only).
-	pc := calls[4]
-	if pc.Name != "paircreate" {
-		t.Fatalf("calls[4] = %s, want paircreate", pc.Name)
+	if pc == nil {
+		t.Fatal("paircreate was not called")
 	}
 	for _, kv := range pc.Env {
 		if strings.HasPrefix(kv, "HORCC_MRCF=") {
@@ -139,6 +147,228 @@ func TestCreateTrueCopyPairDynamicAndWait(t *testing.T) {
 		if !strings.Contains(pcArgs, want) {
 			t.Errorf("paircreate args %q missing %q", pcArgs, want)
 		}
+	}
+}
+
+func TestCreateTrueCopyPairAutoSVOLAutoMUAndAutoSplit(t *testing.T) {
+	mock := &execx.MockRunner{
+		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+			joined := strings.Join(spec.Args, " ")
+			switch {
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+				return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+				return execx.Result{Stdout: "REQID : 00000801\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "modify ldev"):
+				return execx.Result{Stdout: "REQID : 00000802\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get command_status -request_id 00000801"):
+				return execx.Result{Stdout: "REQID R SSB1 SSB2 Serial# ID Description\n00000801 - - - 560999 0x200A -\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get command_status -request_id 00000802"):
+				return execx.Result{Stdout: "REQID R SSB1 SSB2 Serial# ID Description\n00000802 - - - 560999 - -\n"}, nil
+			case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 0"):
+				return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 560888 3000 -\n"}, nil
+			case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 1"):
+				return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PSUS NEVER 100 560777 3001 -\n"}, nil
+			case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 2"):
+				return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+			case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 3"):
+				return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+			case spec.Name == "pairdisplay":
+				return execx.Result{Stdout: "ora_tc vol01(L) (CL1-A,0,0) 560123 100a..P-VOL PSUS DATA 100 560999 200a -\n"}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	local := NewClient(ClientConfig{Runner: mock, Instance: 100, PollInterval: time.Millisecond})
+	remote := NewClient(ClientConfig{Runner: mock, Instance: 200, PollInterval: time.Millisecond})
+
+	res, err := CreateTrueCopyPair(context.Background(), local, TrueCopyCreateOptions{
+		Group:           "ora_tc",
+		DevName:         "vol01",
+		Fence:           FenceData,
+		PVOL:            "0x100A",
+		CreateSVOL:      true,
+		SVOLPoolID:      -1, // Inherit P-VOL pool 0
+		SVOLName:        "ora_svol_01",
+		SVOLDedupe:      true,
+		SVOLCompression: true,
+		SVOLSavingMode:  "inline",
+		SVOLDRS:         true,
+		CreateCopyGroup: true,
+		RemoteClient:    remote,
+		Split:           true,
+		SVOLReadWrite:   true,
+		Timeout:         60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateTrueCopyPair auto-svol+split failed: %v", err)
+	}
+	if !res.SVOLCreated || res.SVOL != "0x200A" || res.SVOLName != "ora_svol_01" || res.MirrorID != "2" || res.FinalStatus != "PSUS" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	var sawRemoteAddLDEV, sawCopyGrpMU2, sawSplitRW bool
+	for _, c := range mock.RecordedCalls() {
+		line := strings.Join(c.Args, " ")
+		if c.Name == "raidcom" && strings.Contains(line, "add ldev -pool 0 -ldev_id auto -capacity 1048576000 -capacity_saving deduplication_compression -capacity_saving_mode inline -drs enable") && strings.HasSuffix(line, "-I200") {
+			sawRemoteAddLDEV = true
+		}
+		if c.Name == "raidcom" && strings.Contains(line, "add copy_grp -copy_grp_name ora_tc") && strings.Contains(line, "-mirror_id 2") {
+			sawCopyGrpMU2 = true
+		}
+		if c.Name == "pairsplit" && strings.Contains(line, "-g ora_tc -d vol01 -rw -I100") {
+			sawSplitRW = true
+		}
+	}
+	if !sawRemoteAddLDEV || !sawCopyGrpMU2 || !sawSplitRW {
+		t.Errorf("missing expected calls: remoteAddLDEV=%v copyGrpMU2=%v splitRW=%v", sawRemoteAddLDEV, sawCopyGrpMU2, sawSplitRW)
+	}
+}
+
+func TestCreateTrueCopyPairGuards(t *testing.T) {
+	// 1. All 4 TC MUs occupied -> fails fast BEFORE allocating remote S-VOL.
+	t.Run("all_4_mus_occupied_no_remote_svol_created", func(t *testing.T) {
+		var remoteAllocated atomic.Bool
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+					remoteAllocated.Store(true)
+				case spec.Name == "pairdisplay" && strings.HasPrefix(joined, "-d 560123 0x100A "):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 560999 2000 -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		local := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		remote := NewClient(ClientConfig{Runner: mock, Instance: 200})
+		_, err := CreateTrueCopyPair(context.Background(), local, TrueCopyCreateOptions{
+			Group:        "ora_tc",
+			DevName:      "vol01",
+			PVOL:         "0x100A",
+			CreateSVOL:   true,
+			SVOLPoolID:   0,
+			RemoteClient: remote,
+		})
+		if err == nil || !strings.Contains(err.Error(), "all 4 TrueCopy mirror units") {
+			t.Fatalf("expected all 4 MUs occupied error, got: %v", err)
+		}
+		if remoteAllocated.Load() {
+			t.Fatal("MUST NOT create remote S-VOL when all 4 TrueCopy MUs are occupied")
+		}
+	})
+
+	// 2. Existing remote S-VOL block size mismatch -> fails fast before adding groups.
+	t.Run("capacity_mismatch_fails_fast", func(t *testing.T) {
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.Contains(joined, "get ldev -ldev_id 0x100A"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.Contains(joined, "get ldev -ldev_id 0x2000"):
+					return execx.Result{Stdout: "Serial# : 560999\nLDEV : 2000\nVOL_Capacity(BLK) : 524288000\nSTS : NML\n"}, nil
+				case spec.Name == "pairdisplay" && strings.HasPrefix(joined, "-d "):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		local := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		remote := NewClient(ClientConfig{Runner: mock, Instance: 200})
+		_, err := CreateTrueCopyPair(context.Background(), local, TrueCopyCreateOptions{
+			Group:        "ora_tc",
+			DevName:      "vol01",
+			PVOL:         "0x100A",
+			SVOL:         "0x2000",
+			RemoteClient: remote,
+		})
+		if err == nil || !strings.Contains(err.Error(), "capacity mismatch") {
+			t.Fatalf("expected capacity mismatch error, got: %v", err)
+		}
+	})
+
+	// 3. Existing remote S-VOL already an active S-VOL -> fails fast.
+	t.Run("existing_remote_svol_already_paired", func(t *testing.T) {
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x2000"):
+					return execx.Result{Stdout: "LDEV 2000(L) (CL1-B,0,0) 560123 2000..S-VOL PAIR DATA 100 560123 0999 -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		local := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		remote := NewClient(ClientConfig{Runner: mock, Instance: 200})
+		_, err := CreateTrueCopyPair(context.Background(), local, TrueCopyCreateOptions{
+			Group:        "ora_tc",
+			DevName:      "vol01",
+			PVOL:         "0x100A",
+			SVOL:         "0x2000",
+			RemoteClient: remote,
+		})
+		if err == nil || !strings.Contains(err.Error(), "already paired") {
+			t.Fatalf("expected already paired error, got: %v", err)
+		}
+	})
+}
+
+func TestSplitAndResyncPair(t *testing.T) {
+	mock := &execx.MockRunner{
+		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+			if spec.Name == "pairdisplay" {
+				return execx.Result{Stdout: "ora_tc vol01(L) (CL1-A,0,0) 560123 1000..P-VOL PSUS DATA 100 560999 2000 -\n"}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+	client := NewClient(ClientConfig{Runner: mock, Instance: 100})
+
+	sRes, err := SplitPair(context.Background(), client, PairActionOptions{
+		Group:         "ora_tc",
+		DevName:       "vol01",
+		SVOLReadWrite: true,
+		Wait:          true,
+		Timeout:       10 * time.Second,
+	})
+	if err != nil || sRes.FinalStatus != "PSUS" {
+		t.Fatalf("SplitPair failed: res=%+v err=%v", sRes, err)
+	}
+
+	rRes, err := ResyncPair(context.Background(), client, PairActionOptions{
+		Group:      "ora_tc",
+		DevName:    "vol01",
+		CopyPace:   7,
+		SwapResync: true,
+		Wait:       true,
+		Timeout:    10 * time.Second,
+	})
+	if err != nil || rRes.Action != "resync" {
+		t.Fatalf("ResyncPair failed: res=%+v err=%v", rRes, err)
+	}
+
+	var sawSplitRW, sawResyncSwaps bool
+	for _, c := range mock.RecordedCalls() {
+		line := strings.Join(c.Args, " ")
+		if c.Name == "pairsplit" && strings.Contains(line, "-g ora_tc -d vol01 -rw -I100") {
+			sawSplitRW = true
+		}
+		if c.Name == "pairresync" && strings.Contains(line, "-g ora_tc -d vol01 -c 7 -swaps -I100") {
+			sawResyncSwaps = true
+		}
+	}
+	if !sawSplitRW || !sawResyncSwaps {
+		t.Errorf("missing expected lifecycle calls: splitRW=%v resyncSwaps=%v", sawSplitRW, sawResyncSwaps)
 	}
 }
 

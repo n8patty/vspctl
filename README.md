@@ -83,10 +83,11 @@ vspctl ldev clone -I 100 --source 0x1000 --create-target --snap-pool 1 \
 vspctl clone -I 100 --source 0x1000 --target 0x2000 --snap-pool 1 \
   --full-clone --simplex
 
-# ShadowImage dynamic clone: auto-create matching S-VOL (inherits source pool if --target-pool omitted),
-# register device & copy groups, sync, split to independent SMPL, and clean up temporary groups
+# ShadowImage dynamic clone: pre-flight MU# 0..2 check, auto-create matching S-VOL,
+# register device & copy groups, update & restart horcm100.conf as dsan001 (--update-horcm),
+# sync, split to independent SMPL, and clean up temporary groups + horcm.conf entries
 vspctl clone -I 100 --method si --source 0x1000 --create-target \
-  --target-name prod_ora_01_si_clone --simplex
+  --target-name prod_ora_01_si_clone --update-horcm --simplex
 
 # ShadowImage against an existing HORCM / copy group (sets HORCC_MRCF=1)
 vspctl clone -I 100 --method si --group si_db_grp --simplex
@@ -98,9 +99,19 @@ vspctl clone -I 100 --method si --group si_db_grp --simplex
 # Create a TrueCopy pair for an existing group (with optional --wait for PAIR sync)
 vspctl pair create -I 100 --group ora_tc --dev vol01 --fence never --wait
 
-# Full end-to-end TrueCopy setup across primary (-I 100) and secondary (-R 200) arrays
+# Full end-to-end TrueCopy setup across primary (-I 100) and secondary (-R 200) arrays:
+# pre-flight checks MU# 0..3 (auto-picking free MU#), auto-creates a matching remote S-VOL
+# with dedupe+compression, creates copy groups, edits & restarts horcm100/horcm200 as dsan001
+# (--update-horcm), syncs, and optionally splits S-VOL read/write
 vspctl pair create -I 100 -R 200 --group ora_tc --dev vol01 \
-  --pvol 0x1000 --svol 0x2000 --create-copy-group --fence data --pace 5
+  --pvol 0x1000 --create-svol --svol-pool 0 --svol-name ora_svol_01 \
+  --svol-dedupe --svol-compression --create-copy-group --update-horcm \
+  --fence data --pace 5 --split --svol-rw
+
+# Standalone TrueCopy / ShadowImage lifecycle commands
+vspctl pair split -I 100 --group ora_tc --dev vol01 --rw
+vspctl pair resync -I 100 --group ora_tc --dev vol01 --pace 5 --wait
+vspctl pair delete -I 100 --group ora_tc --dev vol01
 
 # View pairs (single group, specific LDEV, or auto-discover all groups concurrently)
 vspctl pair list -I 100 --group ora_tc
@@ -122,7 +133,40 @@ vspctl pair rename --mode horcm-conf -I 100 -R 200 --group ora_tc \
   --old vol01 --new prod_ora_01 --restart
 ```
 
-### 6. Additional Operations
+### 6. Thin Image Advanced (TIA) & Immutable Safe Snap Snapshots
+
+```bash
+# Take a 7-day immutable Thin Image Advanced (S-VOL-less) snapshot of a DRS P-VOL
+# Automatically infers the ADR DP pool, uses -snap_mode cascade, and locks with -retention 168
+vspctl snapshot create -I 100 --ldev 0x1000 --group prod_imm_daily --immutable --retention 7d
+
+# Crash-consistent multi-LDEV immutable snapshot (auto-enables cascade + CTG, enforces DRS)
+vspctl snap create -I 100 --ldev 0x1000-0x1003 --group ora_consistent \
+  --retention 30d --require-tia
+
+# View/list snapshots and snapshot groups (with Safe Snap immutability & remaining retention)
+vspctl snap list -I 100
+vspctl snap list -I 100 --immutable-only
+vspctl snap list -I 100 --ldev 0x1000-0x1007 --concurrency 8
+vspctl snap groups -I 100
+
+# Restore P-VOL(s) from a split (PSUS) snapshot or snapshot group
+vspctl snap restore -I 100 --group prod_imm_daily --wait
+vspctl snap restore -I 100 --ldev 0x1000 --mu 0
+
+# Extend immutable Safe Snap retention (refuses shortening active locks)
+vspctl snap retain -I 100 --group prod_imm_daily --retention 60d
+
+# Attach a host-accessible DRS S-VOL to a TIA S-VOL-less snapshot (and detach later)
+vspctl snap map -I 100 --ldev 0x1000 --mu 0 --create-svol --svol-name recovery_mount_01
+vspctl snap unmap -I 100 --ldev 0x1000 --mu 0
+
+# Resync or delete non-immutable snapshots (fails fast if Safe Snap retention is active)
+vspctl snap resync -I 100 --group dev_daily
+vspctl snap delete -I 100 --group dev_daily
+```
+
+### 7. Additional Operations
 
 ```bash
 # HORCM lifecycle (as dsan001)
