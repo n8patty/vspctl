@@ -52,6 +52,10 @@ func ParseRetentionHours(raw string) (int, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid retention period %q (examples: 24h, 7d, 30d, 720)", raw)
 	}
+	// Guard against int64 multiplication overflow before multiplying n * mult.
+	if n > MaxRetentionHours/mult {
+		return 0, fmt.Errorf("retention %q exceeds Hitachi Safe Snap maximum (%d hours / 512 days)", raw, MaxRetentionHours)
+	}
 	hours := n * mult
 	if hours < MinRetentionHours || hours > MaxRetentionHours {
 		return 0, fmt.Errorf("retention %q (%dh) out of Hitachi Safe Snap range (%d..%d hours / 512 days)",
@@ -137,10 +141,14 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 	if len(opts.LDEVs) == 0 {
 		return nil, fmt.Errorf("at least one --ldev P-VOL is required")
 	}
-	if len(opts.LDEVs) > 1 && (strings.TrimSpace(opts.SVOL) != "" || opts.CreateSVOL) {
+	ldevs := deduplicateLDEVs(opts.LDEVs)
+	if len(ldevs) > 1 && (strings.TrimSpace(opts.SVOL) != "" || opts.CreateSVOL) {
 		return nil, fmt.Errorf("--svol / --create-svol is only supported for a single P-VOL; omit it for multi-LDEV TIA S-VOL-less snapshots")
 	}
-	if opts.MirrorID > 1023 {
+	if opts.PoolID < -1 {
+		return nil, fmt.Errorf("invalid --pool %d (must be >= 0, or omit to auto-infer for TIA)", opts.PoolID)
+	}
+	if opts.MirrorID < -1 || opts.MirrorID > 1023 {
 		return nil, fmt.Errorf("invalid --mu %d (Thin Image / TIA supports MU# 0..1023)", opts.MirrorID)
 	}
 
@@ -160,23 +168,28 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 	}
 
 	group := strings.TrimSpace(opts.Group)
+	if group != "" && strings.ContainsAny(group, " \t\r\n") {
+		return nil, fmt.Errorf("invalid --group %q (must not contain whitespace)", opts.Group)
+	}
 	if group == "" {
 		prefix := "tia"
 		if immutable {
 			prefix = "tia_imm"
 		}
-		group = fmt.Sprintf("%s_%s_%d", prefix, strings.TrimPrefix(opts.LDEVs[0].Hex(), "0x"), time.Now().Unix()%100000)
+		group = fmt.Sprintf("%s_%s_%d", prefix, strings.TrimPrefix(ldevs[0].Hex(), "0x"), time.Now().Unix()%100000)
 	}
 
-	// Step 1: Inspect source P-VOL(s) to prefer Thin Image Advanced (DRS-VOL + ADR DP pool).
+	// Step 1: Inspect source P-VOL(s) to prefer Thin Image Advanced (DRS-VOL + per-P-VOL ADR DP pool).
 	var (
-		allDRS      = true
+		allDRS       = true
 		inferredPool string
-		srcBlocks   uint64
-		note        string
+		perLDEVPool  = make(map[ldevid.ID]string, len(ldevs))
+		usedPoolsSet = make(map[string]struct{})
+		srcBlocks    uint64
+		note         string
 	)
 	if client.DryRun {
-		for _, id := range opts.LDEVs {
+		for _, id := range ldevs {
 			_, _ = client.Raidcom(ctx, "get", "ldev", "-ldev_id", id.Hex(), "-fx")
 		}
 		if opts.PoolID >= 0 {
@@ -184,8 +197,12 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 		} else {
 			inferredPool = "<PVOL_DP_POOL>"
 		}
+		for _, id := range ldevs {
+			perLDEVPool[id] = inferredPool
+		}
+		usedPoolsSet[inferredPool] = struct{}{}
 	} else {
-		qRes := client.GetLDEVsConcurrent(ctx, opts.LDEVs, min(8, len(opts.LDEVs)))
+		qRes := client.GetLDEVsConcurrent(ctx, ldevs, min(8, len(ldevs)))
 		for _, r := range qRes {
 			if r.Err != nil {
 				return nil, fmt.Errorf("inspect source P-VOL %s: %w", r.ID.Hex(), r.Err)
@@ -196,8 +213,19 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 			if srcBlocks == 0 {
 				srcBlocks = r.Info.CapacityBlocks
 			}
-			if inferredPool == "" && r.Info.PoolID != "" && !strings.EqualFold(r.Info.PoolID, "NONE") && r.Info.PoolID != "-" {
-				inferredPool = r.Info.PoolID
+			if opts.PoolID >= 0 {
+				p := strconv.Itoa(opts.PoolID)
+				perLDEVPool[r.ID] = p
+				usedPoolsSet[p] = struct{}{}
+				if inferredPool == "" {
+					inferredPool = p
+				}
+			} else if r.Info.PoolID != "" && !strings.EqualFold(r.Info.PoolID, "NONE") && r.Info.PoolID != "-" {
+				perLDEVPool[r.ID] = r.Info.PoolID
+				usedPoolsSet[r.Info.PoolID] = struct{}{}
+				if inferredPool == "" {
+					inferredPool = r.Info.PoolID
+				}
 			}
 		}
 		if !allDRS {
@@ -206,13 +234,22 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 			}
 			note = "source P-VOL is not a DRS volume; falling back to standard Thin Image"
 		}
-		if opts.PoolID >= 0 {
-			inferredPool = strconv.Itoa(opts.PoolID)
-		}
-		if inferredPool == "" {
-			return nil, fmt.Errorf("could not infer pool from source P-VOL; specify --pool <pool_id>")
+		for _, id := range ldevs {
+			if perLDEVPool[id] == "" {
+				if inferredPool != "" {
+					perLDEVPool[id] = inferredPool
+				} else {
+					return nil, fmt.Errorf("could not infer pool from source P-VOL %s; specify --pool <pool_id>", id.Hex())
+				}
+			}
 		}
 	}
+	usedPools := make([]string, 0, len(usedPoolsSet))
+	for p := range usedPoolsSet {
+		usedPools = append(usedPools, p)
+	}
+	slices.Sort(usedPools)
+	poolSummary := strings.Join(usedPools, ",")
 
 	engine := "thin_image_advanced"
 	if !allDRS {
@@ -295,7 +332,7 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 	}
 
 	// Build `-snap_mode` flags (prefer cascade for TIA, plus CTG for multi-LDEV consistency).
-	useCTG := opts.CTG || len(opts.LDEVs) > 1
+	useCTG := opts.CTG || len(ldevs) > 1
 	var snapModes []string
 	if opts.Cascade {
 		snapModes = append(snapModes, "cascade")
@@ -305,19 +342,19 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 	}
 
 	// Step 3: Register snapshot pair(s) via `raidcom add snapshot`.
-	pvolHexes := make([]string, 0, len(opts.LDEVs))
-	for _, id := range opts.LDEVs {
+	pvolHexes := make([]string, 0, len(ldevs))
+	for _, id := range ldevs {
 		pvolHexes = append(pvolHexes, id.Hex())
 		addSnapArgs := []string{"add", "snapshot", "-ldev_id", id.Hex()}
 		if svolHex != "" {
 			addSnapArgs = append(addSnapArgs, svolHex)
 		}
-		addSnapArgs = append(addSnapArgs, "-pool", inferredPool, "-snapshotgroup", group)
+		addSnapArgs = append(addSnapArgs, "-pool", perLDEVPool[id], "-snapshotgroup", group)
 		if len(snapModes) > 0 {
 			addSnapArgs = append(addSnapArgs, "-snap_mode")
 			addSnapArgs = append(addSnapArgs, snapModes...)
 		}
-		if opts.MirrorID >= 0 && len(opts.LDEVs) == 1 {
+		if opts.MirrorID >= 0 && len(ldevs) == 1 {
 			addSnapArgs = append(addSnapArgs, "-mirror_id", strconv.Itoa(opts.MirrorID))
 		}
 		if _, err := client.Raidcom(ctx, addSnapArgs...); err != nil {
@@ -368,7 +405,7 @@ func CreateSnapshot(ctx context.Context, client *Client, opts SnapshotCreateOpti
 		PVOLs:          pvolHexes,
 		SVOL:           svolHex,
 		SVOLless:       svolHex == "",
-		PoolID:         inferredPool,
+		PoolID:         poolSummary,
 		MirrorID:       mirrorStr,
 		SnapMode:       strings.Join(snapModes, " "),
 		Immutable:      immutable,
@@ -400,6 +437,13 @@ func ListSnapshots(ctx context.Context, client *Client, opts SnapshotListOptions
 
 	switch {
 	case len(opts.LDEVs) > 0:
+		ldevs := deduplicateLDEVs(opts.LDEVs)
+		if client.DryRun {
+			for _, id := range ldevs {
+				_, _ = client.GetSnapshotsDetail(ctx, &id, "")
+			}
+			return nil, nil
+		}
 		conc := opts.Concurrency
 		if conc <= 0 {
 			conc = min(8, max(2, runtime.NumCPU()))
@@ -408,10 +452,10 @@ func ListSnapshots(ctx context.Context, client *Client, opts SnapshotListOptions
 			items []SnapshotPair
 			err   error
 		}
-		outs := make([]qOut, len(opts.LDEVs))
-		workers := min(conc, len(opts.LDEVs))
-		jobs := make(chan int, len(opts.LDEVs))
-		for i := range opts.LDEVs {
+		outs := make([]qOut, len(ldevs))
+		workers := min(conc, len(ldevs))
+		jobs := make(chan int, len(ldevs))
+		for i := range ldevs {
 			jobs <- i
 		}
 		close(jobs)
@@ -422,7 +466,7 @@ func ListSnapshots(ctx context.Context, client *Client, opts SnapshotListOptions
 			go func() {
 				defer wg.Done()
 				for i := range jobs {
-					id := opts.LDEVs[i]
+					id := ldevs[i]
 					items, err := client.GetSnapshotsDetail(ctx, &id, "")
 					outs[i] = qOut{items: items, err: err}
 				}
@@ -432,7 +476,7 @@ func ListSnapshots(ctx context.Context, client *Client, opts SnapshotListOptions
 
 		for i, o := range outs {
 			if o.err != nil {
-				return nil, fmt.Errorf("ldev %s: %w", opts.LDEVs[i].Hex(), o.err)
+				return nil, fmt.Errorf("ldev %s: %w", ldevs[i].Hex(), o.err)
 			}
 			all = append(all, o.items...)
 		}
@@ -522,7 +566,7 @@ func ListSnapshotGroups(ctx context.Context, client *Client, immutableOnly bool)
 		if s.RetentionHours > a.summary.MaxRetentionHours {
 			a.summary.MaxRetentionHours = s.RetentionHours
 		}
-		if s.SplitTime != "" && s.SplitTime != "-" && s.SplitTime > a.summary.LatestSplitTime {
+		if s.SplitTime != "" && strings.Trim(s.SplitTime, "-") != "" && s.SplitTime > a.summary.LatestSplitTime {
 			a.summary.LatestSplitTime = s.SplitTime
 		}
 	}
@@ -549,9 +593,15 @@ type SnapshotTarget struct {
 	MirrorID int // -1 if unset
 }
 
-func (t SnapshotTarget) validate() (targetArgs []string, parsedLDEV *ldevid.ID, desc string, err error) {
+func (t SnapshotTarget) validate(allowLDEVWithGroup bool) (targetArgs []string, parsedLDEV *ldevid.ID, desc string, err error) {
 	grp := strings.TrimSpace(t.Group)
 	ldevStr := strings.TrimSpace(t.LDEV)
+	if grp != "" && strings.ContainsAny(grp, " \t\r\n") {
+		return nil, nil, "", fmt.Errorf("invalid --group %q (must not contain whitespace)", t.Group)
+	}
+	if t.MirrorID < -1 || t.MirrorID > 1023 {
+		return nil, nil, "", fmt.Errorf("invalid --mu %d (Thin Image / TIA supports MU# 0..1023)", t.MirrorID)
+	}
 	if grp == "" && ldevStr == "" {
 		return nil, nil, "", fmt.Errorf("specify --group <snapshot_group> or --ldev <pvol> --mu <mirror_id>")
 	}
@@ -560,15 +610,14 @@ func (t SnapshotTarget) validate() (targetArgs []string, parsedLDEV *ldevid.ID, 
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("invalid --ldev %q: %w", ldevStr, err)
 		}
-		if t.MirrorID < 0 && grp == "" {
-			return nil, nil, "", fmt.Errorf("--mu <mirror_id> is required when targeting a snapshot by --ldev")
-		}
-		args := []string{"-ldev_id", id.Hex()}
 		if t.MirrorID >= 0 {
-			args = append(args, "-mirror_id", strconv.Itoa(t.MirrorID))
+			args := []string{"-ldev_id", id.Hex(), "-mirror_id", strconv.Itoa(t.MirrorID)}
 			return args, &id, fmt.Sprintf("%s (MU# %d)", id.Hex(), t.MirrorID), nil
 		}
-		return []string{"-snapshotgroup", grp}, &id, grp, nil
+		if allowLDEVWithGroup && grp != "" {
+			return []string{"-snapshotgroup", grp}, &id, fmt.Sprintf("%s (%s)", id.Hex(), grp), nil
+		}
+		return nil, nil, "", fmt.Errorf("--mu <mirror_id> is required when targeting a snapshot by --ldev (to avoid affecting the entire snapshot group)")
 	}
 	return []string{"-snapshotgroup", grp}, nil, grp, nil
 }
@@ -589,7 +638,7 @@ type SnapshotActionResult struct {
 // RestoreSnapshot restores a P-VOL or entire snapshot group from a split (`PSUS`) snapshot.
 func RestoreSnapshot(ctx context.Context, client *Client, target SnapshotTarget, force, wait bool, timeout time.Duration, onProgress func(stage, status string, pct int)) (*SnapshotActionResult, error) {
 	start := time.Now()
-	tArgs, ldevPtr, desc, err := target.validate()
+	tArgs, ldevPtr, desc, err := target.validate(false)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +705,7 @@ func RestoreSnapshot(ctx context.Context, client *Client, target SnapshotTarget,
 // ExtendSnapshotRetention locks or extends Safe Snap immutable retention hours on an existing split snapshot.
 func ExtendSnapshotRetention(ctx context.Context, client *Client, target SnapshotTarget, retentionHours int) (*SnapshotActionResult, error) {
 	start := time.Now()
-	tArgs, ldevPtr, desc, err := target.validate()
+	tArgs, ldevPtr, desc, err := target.validate(false)
 	if err != nil {
 		return nil, err
 	}
@@ -700,7 +749,7 @@ func ExtendSnapshotRetention(ctx context.Context, client *Client, target Snapsho
 // ResyncSnapshot refreshes a non-immutable snapshot (`-snapshot_data resync`).
 func ResyncSnapshot(ctx context.Context, client *Client, target SnapshotTarget) (*SnapshotActionResult, error) {
 	start := time.Now()
-	tArgs, ldevPtr, desc, err := target.validate()
+	tArgs, ldevPtr, desc, err := target.validate(false)
 	if err != nil {
 		return nil, err
 	}
@@ -709,8 +758,8 @@ func ResyncSnapshot(ctx context.Context, client *Client, target SnapshotTarget) 
 		if snaps, err := inspectTargetSnapshots(ctx, client, ldevPtr, target.Group, target.MirrorID); err == nil {
 			for _, s := range snaps {
 				if s.Immutable {
-					return nil, fmt.Errorf("cannot resync immutable snapshot %s (LDEV %s MU# %s): Safe Snap retention active (%dh)",
-						s.Group, s.LDEV, s.MirrorID, s.RetentionHours)
+					return nil, fmt.Errorf("cannot resync immutable snapshot %s (LDEV %s MU# %s): %s",
+						s.Group, s.LDEV, s.MirrorID, describeImmutableLock(s))
 				}
 			}
 		}
@@ -750,7 +799,7 @@ type SnapshotMapOptions struct {
 func MapSnapshot(ctx context.Context, client *Client, opts SnapshotMapOptions) (*SnapshotActionResult, error) {
 	start := time.Now()
 	target := opts.Target
-	tArgs, ldevPtr, desc, err := target.validate()
+	tArgs, ldevPtr, desc, err := target.validate(true)
 	if err != nil {
 		return nil, err
 	}
@@ -935,7 +984,7 @@ func MapSnapshot(ctx context.Context, client *Client, opts SnapshotMapOptions) (
 // immutability retention is still active.
 func DeleteSnapshot(ctx context.Context, client *Client, target SnapshotTarget, force bool) (*SnapshotActionResult, error) {
 	start := time.Now()
-	tArgs, ldevPtr, desc, err := target.validate()
+	tArgs, ldevPtr, desc, err := target.validate(false)
 	if err != nil {
 		return nil, err
 	}
@@ -947,8 +996,8 @@ func DeleteSnapshot(ctx context.Context, client *Client, target SnapshotTarget, 
 		}
 		for _, s := range snaps {
 			if s.Immutable {
-				return nil, fmt.Errorf("cannot delete immutable snapshot %s (LDEV %s MU# %s): Safe Snap retention active (%dh remaining)",
-					s.Group, s.LDEV, s.MirrorID, s.RetentionHours)
+				return nil, fmt.Errorf("cannot delete immutable snapshot %s (LDEV %s MU# %s): %s",
+					s.Group, s.LDEV, s.MirrorID, describeImmutableLock(s))
 			}
 		}
 	}
@@ -1049,4 +1098,27 @@ func waitForTargetSnapshots(ctx context.Context, client *Client, ldevPtr *ldevid
 			}
 		}
 	}
+}
+
+func deduplicateLDEVs(ids []ldevid.ID) []ldevid.ID {
+	seen := make(map[ldevid.ID]struct{}, len(ids))
+	out := make([]ldevid.ID, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func describeImmutableLock(s SnapshotPair) string {
+	if s.RetentionHours > 0 {
+		return fmt.Sprintf("Safe Snap retention active (%dh remaining)", s.RetentionHours)
+	}
+	if s.RetentionRaw != "" {
+		return fmt.Sprintf("Safe Snap retention active (%s)", s.RetentionRaw)
+	}
+	return "Safe Snap retention active (MODE=S)"
 }

@@ -478,6 +478,12 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 	if opts.MirrorID != nil && (*opts.MirrorID < 0 || *opts.MirrorID >= MaxTrueCopyMUs) {
 		return nil, fmt.Errorf("TrueCopy --mu %d out of range (valid mirror units: 0..3)", *opts.MirrorID)
 	}
+	if opts.SVOLReadWrite && !opts.Split {
+		return nil, fmt.Errorf("--svol-rw requires --split")
+	}
+	if opts.SVOLReadWrite && opts.Simplex {
+		return nil, fmt.Errorf("--svol-rw cannot be combined with --simplex (unpaired SMPL volumes are already read/write)")
+	}
 
 	res := &TrueCopyCreateResult{
 		Group:     group,
@@ -637,11 +643,7 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 					}
 				}
 				if remoteSerial != "" {
-					checkMUs := []int{0}
-					if selectedMU > 0 {
-						checkMUs = append(checkMUs, selectedMU)
-					}
-					sStatuses, err := InspectLDEVMUs(ctx, opts.RemoteClient, remoteSerial, svolID, false, checkMUs)
+					sStatuses, err := InspectLDEVMUs(ctx, opts.RemoteClient, remoteSerial, svolID, false, []int{0, 1, 2, 3})
 					if err != nil {
 						return nil, fmt.Errorf("pre-flight check remote S-VOL %s: %w", svolHex, err)
 					}
@@ -804,6 +806,16 @@ func CreateTrueCopyPair(ctx context.Context, localClient *Client, opts TrueCopyC
 				Opts:         opts.HorcmSync,
 			})
 			if err != nil {
+				if !localClient.DryRun {
+					if res.CreatedCopyGrp {
+						_ = opts.RemoteClient.DeleteCopyGroup(ctx, group)
+						_ = localClient.DeleteCopyGroup(ctx, group)
+					}
+					if res.RegisteredDGs {
+						_ = deleteDeviceGroupByHex(ctx, opts.RemoteClient, remoteDG, svolHex)
+						_ = deleteDeviceGroupByHex(ctx, localClient, localDG, pvolHex)
+					}
+				}
 				return nil, err
 			}
 			res.HorcmSync = hs

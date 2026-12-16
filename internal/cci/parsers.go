@@ -488,6 +488,7 @@ func ParsePoolOutput(stdout string) ([]PoolInfo, error) {
 func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 	var pairs []SnapshotPair
 	headerIdx := map[string]int{}
+	headerCols := 0
 
 	scanner := bufio.NewScanner(strings.NewReader(stdout))
 	for scanner.Scan() {
@@ -501,6 +502,7 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 		}
 		if strings.EqualFold(fields[0], "SnapShot_name") || strings.EqualFold(fields[0], "Snapshot_name") {
 			headerIdx = make(map[string]int, len(fields))
+			headerCols = len(fields)
 			for i, h := range fields {
 				headerIdx[strings.ToUpper(h)] = i
 			}
@@ -509,12 +511,12 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 
 		// Normalize 2-token SPLT-TIME (e.g. "2026-12-15 23:00:00") so columns
 		// appearing after SPLT-TIME (such as TYPE or RETENTION(H)) remain aligned.
-		if len(headerIdx) > 0 && len(fields) > len(headerIdx) {
+		if headerCols > 0 && len(fields) > headerCols {
 			if spltIdx, ok := headerIdx["SPLT-TIME"]; ok && spltIdx < len(fields) {
-				if spltIdx == len(headerIdx)-1 {
+				if spltIdx == headerCols-1 {
 					fields[spltIdx] = strings.Join(fields[spltIdx:], " ")
 					fields = fields[:spltIdx+1]
-				} else if spltIdx+1 < len(fields) && (len(fields) == len(headerIdx)+1 || strings.Contains(fields[spltIdx+1], ":")) {
+				} else if spltIdx+1 < len(fields) && (len(fields) == headerCols+1 || strings.Contains(fields[spltIdx+1], ":")) {
 					fields[spltIdx] = fields[spltIdx] + " " + fields[spltIdx+1]
 					fields = append(fields[:spltIdx+1], fields[spltIdx+2:]...)
 				}
@@ -570,12 +572,15 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 		}
 
 		retStr := getField(-1, "RETENTION(H)", "RETENTION", "R_TIME", "R_TIME(H)", "RM_TIME", "RETENTION_TIME")
-		if retStr != "" && retStr != "-" && !strings.EqualFold(retStr, "NONE") {
+		if retStr != "" && !isEmptyRetentionToken(retStr) {
 			p.RetentionRaw = retStr
-			if hrs, err := parseRetentionValue(retStr); err == nil && hrs > 0 {
-				p.RetentionHours = hrs
-				p.Immutable = true
-			} else if strings.Trim(retStr, "-0") != "" {
+			if hrs, err := parseRetentionValue(retStr); err == nil {
+				if hrs > 0 {
+					p.RetentionHours = hrs
+					p.Immutable = true
+				}
+			} else {
+				// Non-numeric non-sentinel value (e.g., an explicit expiration date/time).
 				p.Immutable = true
 			}
 		}
@@ -588,6 +593,18 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 		pairs = append(pairs, p)
 	}
 	return pairs, scanner.Err()
+}
+
+func isEmptyRetentionToken(raw string) bool {
+	u := strings.ToUpper(strings.TrimSpace(raw))
+	if u == "" || strings.Trim(u, "-") == "" {
+		return true
+	}
+	switch u {
+	case "NONE", "N/A", "NA", "DISABLE", "DISABLED", "OFF", "EXPIRED", "FALSE", "NO":
+		return true
+	}
+	return false
 }
 
 func parseRetentionValue(raw string) (int, error) {
