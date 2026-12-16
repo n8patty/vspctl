@@ -83,7 +83,12 @@ vspctl ldev clone -I 100 --source 0x1000 --create-target --snap-pool 1 \
 vspctl clone -I 100 --source 0x1000 --target 0x2000 --snap-pool 1 \
   --full-clone --simplex
 
-# ShadowImage paircreate -> pairevtwait -> pairsplit (sets HORCC_MRCF=1)
+# ShadowImage dynamic clone: auto-create matching S-VOL (inherits source pool if --target-pool omitted),
+# register device & copy groups, sync, split to independent SMPL, and clean up temporary groups
+vspctl clone -I 100 --method si --source 0x1000 --create-target \
+  --target-name prod_ora_01_si_clone --simplex
+
+# ShadowImage against an existing HORCM / copy group (sets HORCC_MRCF=1)
 vspctl clone -I 100 --method si --group si_db_grp --simplex
 ```
 

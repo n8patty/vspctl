@@ -145,6 +145,37 @@ func TestCLILDEVCreateAndCloneDryRun(t *testing.T) {
 			t.Errorf("clone dry-run output missing %q:\n%s", want, cloneOut)
 		}
 	}
+
+	// ShadowImage dynamic clone with --create-target and --simplex (dry-run).
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"clone",
+		"-I", "100",
+		"--method", "si",
+		"--source", "0x1000",
+		"--create-target",
+		"--target-pool", "0",
+		"--target-name", "prod_db_si_clone",
+		"--simplex",
+		"--dry-run",
+	})
+	if code != 0 {
+		t.Fatalf("SI dynamic clone exited %d: stderr=%s", code, stderr.String())
+	}
+	siOut := stdout.String()
+	for _, want := range []string{
+		"raidcom add ldev -pool 0 -ldev_id auto",
+		"raidcom add device_grp",
+		"raidcom add copy_grp",
+		"HORCC_MRCF=1 paircreate",
+		"HORCC_MRCF=1 pairsplit",
+		"raidcom delete copy_grp",
+	} {
+		if !strings.Contains(siOut, want) {
+			t.Errorf("SI dynamic clone dry-run missing %q:\n%s", want, siOut)
+		}
+	}
 }
 
 func TestCLIPairCopyGroupAndDeviceGroup(t *testing.T) {

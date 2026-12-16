@@ -555,25 +555,29 @@ func ParsePairDisplayOutput(stdout string) ([]PairInfo, error) {
 				break
 			}
 		}
-		if roleIdx < 4 {
+		if roleIdx < 2 {
 			continue
 		}
 
-		pairVol := fields[1]
+		group := fields[0]
+		pairVol := ""
 		loc := ""
-		if strings.HasSuffix(pairVol, "(L)") {
-			pairVol = strings.TrimSuffix(pairVol, "(L)")
-			loc = "L"
-		} else if strings.HasSuffix(pairVol, "(R)") {
-			pairVol = strings.TrimSuffix(pairVol, "(R)")
-			loc = "R"
-		} else if len(fields) > 2 && (fields[2] == "L" || fields[2] == "R") {
-			loc = fields[2]
+		if roleIdx >= 3 {
+			pairVol = fields[1]
+			if strings.HasSuffix(pairVol, "(L)") {
+				pairVol = strings.TrimSuffix(pairVol, "(L)")
+				loc = "L"
+			} else if strings.HasSuffix(pairVol, "(R)") {
+				pairVol = strings.TrimSuffix(pairVol, "(R)")
+				loc = "R"
+			} else if roleIdx >= 4 && (fields[2] == "L" || fields[2] == "R") {
+				loc = fields[2]
+			}
 		}
 
 		role := strings.ToUpper(fields[roleIdx])
 		info := PairInfo{
-			Group:    fields[0],
+			Group:    group,
 			PairVol:  pairVol,
 			Location: loc,
 			Serial:   fields[roleIdx-2],

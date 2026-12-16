@@ -286,6 +286,258 @@ func TestCloneAndSplitShadowImage(t *testing.T) {
 	}
 }
 
+func TestCloneAndSplitShadowImageAutoCreateTarget(t *testing.T) {
+	mock := &execx.MockRunner{
+		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+			joined := strings.Join(spec.Args, " ")
+			switch {
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+				return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+				return execx.Result{Stdout: "REQID : 00000501\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "modify ldev"):
+				return execx.Result{Stdout: "REQID : 00000502\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get command_status -request_id 00000501"):
+				return execx.Result{Stdout: "REQID R SSB1 SSB2 Serial# ID Description\n00000501 - - - 560123 0x200A -\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get command_status -request_id 00000502"):
+				return execx.Result{Stdout: "REQID R SSB1 SSB2 Serial# ID Description\n00000502 - - - 560123 - -\n"}, nil
+			case spec.Name == "pairdisplay":
+				return execx.Result{
+					Stdout: "vspctl_si_100A_1 cln_100A(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n",
+				}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	client := NewClient(ClientConfig{Runner: mock, Instance: 100, PollInterval: time.Millisecond})
+	res, err := CloneAndSplit(context.Background(), client, CloneOptions{
+		Method:       CloneMethodSI,
+		SourceLDEV:   "0x100A",
+		CreateTarget: true,
+		TargetPoolID: -1, // Should inherit source B_POOLID : 0!
+		TargetName:   "prod_ora_01_si",
+		MirrorID:     -1,
+		CopyPace:     5,
+		Simplex:      true,
+		Wait:         true,
+		Timeout:      60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CloneAndSplit SI auto-create failed: %v", err)
+	}
+	if !res.TargetCreated || res.SourceLDEV != "0x100A" || res.TargetLDEV != "0x200A" ||
+		res.TargetName != "prod_ora_01_si" || !res.GroupsCleaned || res.FinalStatus != "SMPL" {
+		t.Fatalf("unexpected dynamic SI clone result: %+v", res)
+	}
+
+	var sawAddTargetPool0, sawCopyGrp, sawPairCreate, sawDelCopyGrp bool
+	for _, c := range mock.RecordedCalls() {
+		line := strings.Join(c.Args, " ")
+		if c.Name == "raidcom" && strings.Contains(line, "add ldev -pool 0 -ldev_id auto -capacity 1048576000") {
+			sawAddTargetPool0 = true
+		}
+		if c.Name == "raidcom" && strings.HasPrefix(line, "add copy_grp -copy_grp_name ") && strings.Contains(line, "_P ") && strings.Contains(line, "_S") {
+			sawCopyGrp = true
+		}
+		if c.Name == "paircreate" && strings.Contains(line, "-vl -c 5") {
+			sawPairCreate = true
+		}
+		if c.Name == "raidcom" && strings.HasPrefix(line, "delete copy_grp -copy_grp_name ") {
+			sawDelCopyGrp = true
+		}
+	}
+	if !sawAddTargetPool0 || !sawCopyGrp || !sawPairCreate || !sawDelCopyGrp {
+		t.Errorf("missing expected dynamic SI calls: addTarget=%v copyGrp=%v paircreate=%v delCopyGrp=%v",
+			sawAddTargetPool0, sawCopyGrp, sawPairCreate, sawDelCopyGrp)
+	}
+	if res.MirrorID != "0" {
+		t.Errorf("expected auto-selected MirrorID 0, got %q", res.MirrorID)
+	}
+}
+
+func TestCloneAndSplitShadowImageMUGuards(t *testing.T) {
+	// 1. Auto-select skips occupied MU# 0 and MU# 1 and picks free MU# 2.
+	t.Run("auto_select_skips_occupied_picks_mu2", func(t *testing.T) {
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+					return execx.Result{Stdout: "REQID : 00000601\n"}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get command_status"):
+					return execx.Result{Stdout: "REQID R SSB1 SSB2 Serial# ID Description\n00000601 - - - 560123 0x200C -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 0"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 560123 200a -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 1"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PSUS NEVER 100 560123 200b -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 2"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+				case spec.Name == "pairdisplay":
+					return execx.Result{Stdout: "cg cln(L) (CL1-A,0,0) 560123 100a..P-VOL PSUS NEVER 100 560123 200c -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		client := NewClient(ClientConfig{Runner: mock, Instance: 100, PollInterval: time.Millisecond})
+		res, err := CloneAndSplit(context.Background(), client, CloneOptions{
+			Method:       CloneMethodSI,
+			SourceLDEV:   "0x100A",
+			CreateTarget: true,
+			TargetPoolID: -1,
+			MirrorID:     -1,
+			Wait:         true,
+			Timeout:      10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.MirrorID != "2" {
+			t.Errorf("expected auto-selected MU# 2, got %q", res.MirrorID)
+		}
+		sawMU2CopyGrp := false
+		for _, c := range mock.RecordedCalls() {
+			if c.Name == "raidcom" && strings.Contains(strings.Join(c.Args, " "), "add copy_grp") &&
+				strings.Contains(strings.Join(c.Args, " "), "-mirror_id 2") {
+				sawMU2CopyGrp = true
+			}
+		}
+		if !sawMU2CopyGrp {
+			t.Error("expected `raidcom add copy_grp ... -mirror_id 2`")
+		}
+	})
+
+	// 2. All 3 MU#s (0, 1, 2) occupied -> fail fast BEFORE calling `raidcom add ldev`!
+	t.Run("all_3_mus_occupied_fails_before_allocating_target", func(t *testing.T) {
+		var allocatedTarget atomic.Bool
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+					allocatedTarget.Store(true)
+					return execx.Result{Stdout: "REQID : 00000602\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 0"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 560123 2000 -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 1"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PSUS NEVER 100 560123 2001 -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 2"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL COPY NEVER 55 560123 2002 -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		client := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		_, err := CloneAndSplit(context.Background(), client, CloneOptions{
+			Method:       CloneMethodSI,
+			SourceLDEV:   "0x100A",
+			CreateTarget: true,
+			TargetPoolID: 0,
+			MirrorID:     -1,
+			Wait:         true,
+		})
+		if err == nil {
+			t.Fatal("expected error when all 3 MU#s are occupied")
+		}
+		for _, want := range []string{"all 3 ShadowImage mirror units", "MU#0=PAIR(->2000)", "MU#1=PSUS(->2001)", "MU#2=COPY(->2002)"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if allocatedTarget.Load() {
+			t.Fatal("MUST NOT allocate target LDEV when all 3 MU#s are occupied!")
+		}
+	})
+
+	// 3. Explicit --mu 1 already occupied -> fail fast BEFORE allocating target LDEV!
+	t.Run("explicit_mu_occupied_fails_fast", func(t *testing.T) {
+		var allocatedTarget atomic.Bool
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "add ldev"):
+					allocatedTarget.Store(true)
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A 1"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 560123 2001 -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		client := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		_, err := CloneAndSplit(context.Background(), client, CloneOptions{
+			Method:       CloneMethodSI,
+			SourceLDEV:   "0x100A",
+			CreateTarget: true,
+			TargetPoolID: 0,
+			MirrorID:     1,
+			Wait:         true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "MU# 1 is already in use") {
+			t.Fatalf("expected occupied MU# 1 error, got: %v", err)
+		}
+		if allocatedTarget.Load() {
+			t.Fatal("MUST NOT allocate target LDEV when explicit --mu is occupied!")
+		}
+	})
+
+	// 4. Out-of-range --mu 3 fails immediately.
+	t.Run("invalid_mu_out_of_range", func(t *testing.T) {
+		client := NewClient(ClientConfig{Runner: &execx.MockRunner{}, Instance: 100})
+		_, err := CloneAndSplit(context.Background(), client, CloneOptions{
+			Method:       CloneMethodSI,
+			SourceLDEV:   "0x100A",
+			CreateTarget: true,
+			TargetPoolID: 0,
+			MirrorID:     3,
+		})
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("expected out-of-range error for --mu 3, got: %v", err)
+		}
+	})
+
+	// 5. Existing target LDEV already an active S-VOL -> fail fast before creating groups.
+	t.Run("existing_target_already_svol", func(t *testing.T) {
+		var addedGroup atomic.Bool
+		mock := &execx.MockRunner{
+			Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "get ldev"):
+					return execx.Result{Stdout: sampleGetLDEVOutput}, nil
+				case spec.Name == "raidcom" && strings.HasPrefix(joined, "add device_grp"):
+					addedGroup.Store(true)
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x100A"):
+					return execx.Result{Stdout: "LDEV 100a(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -\n"}, nil
+				case spec.Name == "pairdisplay" && strings.Contains(joined, "-d 560123 0x2000 0"):
+					return execx.Result{Stdout: "LDEV 2000(L) (CL1-A,0,1) 560123 2000..S-VOL PAIR NEVER 100 560123 0999 -\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		client := NewClient(ClientConfig{Runner: mock, Instance: 100})
+		_, err := CloneAndSplit(context.Background(), client, CloneOptions{
+			Method:       CloneMethodSI,
+			SourceLDEV:   "0x100A",
+			TargetLDEV:   "0x2000",
+			CreateTarget: false,
+			MirrorID:     -1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "already an active ShadowImage S-VOL") {
+			t.Fatalf("expected active S-VOL error, got: %v", err)
+		}
+		if addedGroup.Load() {
+			t.Fatal("MUST NOT add device_grp when target LDEV is already an active S-VOL!")
+		}
+	})
+}
+
 func TestGetLDEVsConcurrentAndDeleteSafety(t *testing.T) {
 	mock := &execx.MockRunner{
 		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {

@@ -322,6 +322,7 @@ func formatBatchName(template string, index, total int) string {
 func (a *App) runLDEVClone(ctx context.Context, g GlobalFlags, args []string) error {
 	fs := a.newFlagSet("ldev clone", `USAGE
   vspctl ldev clone -I <instance> --source <ldev> --snap-pool <pool> (--target <ldev> | --create-target) [flags]
+  vspctl ldev clone -I <instance> --method si --source <ldev> --create-target [--target-pool <pool>] [flags]
   vspctl ldev clone -I <instance> --method si --group <horcm_group> [flags]
 
 DESCRIPTION
@@ -331,8 +332,12 @@ DESCRIPTION
       optionally auto-provisioning a matching S-VOL of identical block capacity,
       creating the snapshot/clone pair, splitting or full-cloning, polling until
       complete, and optionally unpairing (--simplex).
-    - ShadowImage (--method si): traditional paircreate -> pairevtwait ->
-      pairsplit workflow with HORCC_MRCF=1.
+    - ShadowImage (--method si): supports both pre-defined HORCM/copy groups
+      (--group) and fully dynamic mode (--source + --create-target/--target),
+      which auto-provisions a matching DP-VOL S-VOL (inheriting source pool if
+      --target-pool is omitted), creates device & copy groups, runs paircreate
+      -> pairevtwait -> pairsplit with HORCC_MRCF=1, and cleans up temporary
+      groups when --simplex is used.
 
 EXAMPLES
   # Thin Image clone + split with auto-created matching target volume
@@ -343,7 +348,11 @@ EXAMPLES
   vspctl ldev clone -I 100 --source 0x1000 --target 0x2000 --snap-pool 1 \
     --full-clone --simplex
 
-  # ShadowImage paircreate, sync, and split to independent SMPL clone
+  # ShadowImage dynamic clone: auto-create matching S-VOL, pair, sync, split to SMPL
+  vspctl ldev clone -I 100 --method si --source 0x1000 --create-target \
+    --target-name prod_db_si_clone --simplex
+
+  # ShadowImage against an existing HORCM / copy group
   vspctl ldev clone -I 100 --method si --group si_db_grp --simplex`)
 
 	bindGlobalFlags(fs, &g)
@@ -367,6 +376,7 @@ EXAMPLES
 		siDev         string
 		copyPace      int
 		quickSplit    bool
+		cleanupGroups bool
 		simplex       bool
 		wait          bool
 		cloneTimeout  time.Duration
@@ -375,23 +385,24 @@ EXAMPLES
 	bindInstanceFlag(fs, &instFlag)
 	fs.StringVar(&runUser, "user", "", "Optional OS user to run CCI commands as (e.g. dsan001)")
 	fs.StringVar(&method, "method", string(cci.CloneMethodTI), "Replication method: ti (Thin Image) or si (ShadowImage)")
-	fs.StringVar(&sourceLDEV, "source", "", "Source P-VOL LDEV ID (0x1000, 10:00, 4096) [TI]")
+	fs.StringVar(&sourceLDEV, "source", "", "Source P-VOL LDEV ID (0x1000, 10:00, 4096)")
 	fs.StringVar(&sourceLDEV, "ldev", "", "Alias for --source")
-	fs.StringVar(&targetLDEV, "target", "", "Target S-VOL LDEV ID or 'auto' [TI]")
+	fs.StringVar(&targetLDEV, "target", "", "Target S-VOL LDEV ID or 'auto'")
 	fs.StringVar(&targetLDEV, "svol", "", "Alias for --target")
-	fs.BoolVar(&createTarget, "create-target", false, "Auto-create target S-VOL sized to match source LDEV blocks [TI]")
-	fs.IntVar(&targetPool, "target-pool", -1, "DP pool for auto-created target S-VOL (-1 = snap / snap-pool) [TI]")
-	fs.StringVar(&targetName, "target-name", "", "Nickname to assign to the target clone LDEV [TI]")
-	fs.BoolVar(&targetDRS, "target-drs", false, "Enable DRS on auto-created target LDEV [TI]")
+	fs.BoolVar(&createTarget, "create-target", false, "Auto-create target S-VOL sized to match source LDEV blocks (TI and SI)")
+	fs.IntVar(&targetPool, "target-pool", -1, "DP pool for auto-created target S-VOL (-1 = snap/snap-pool for TI, source pool for SI)")
+	fs.StringVar(&targetName, "target-name", "", "Nickname to assign to the target clone LDEV")
+	fs.BoolVar(&targetDRS, "target-drs", false, "Enable DRS on auto-created target LDEV")
 	fs.IntVar(&snapPool, "snap-pool", -1, "Snapshot / HTI pool ID [TI]")
 	fs.StringVar(&snapGroup, "snapshot-group", "", "Snapshot group name (auto-generated if omitted) [TI]")
-	fs.IntVar(&mirrorID, "mu", -1, "Optional mirror unit ID (-1 = array auto) [TI]")
+	fs.IntVar(&mirrorID, "mu", -1, "Optional mirror unit ID (-1 = array auto)")
 	fs.IntVar(&copySize, "copy-size", 0, "Optional TI copy size/pace [TI]")
 	fs.BoolVar(&fullClone, "full-clone", false, "Run -snapshot_data clone (full background copy) instead of split-only [TI]")
-	fs.StringVar(&siGroup, "group", "", "HORCM_LDEV device group name [SI]")
+	fs.StringVar(&siGroup, "group", "", "HORCM_LDEV / copy group name (optional when using --source with SI) [SI]")
 	fs.StringVar(&siDev, "dev", "", "Optional specific pair device name within --group [SI]")
 	fs.IntVar(&copyPace, "pace", 3, "ShadowImage copy pace (-c 1..15) [SI]")
-	fs.BoolVar(&quickSplit, "quick-split", false, "ShadowImage quick split without waiting for full PAIR sync [SI]")
+	fs.BoolVar(&quickSplit, "quick-split", false, "ShadowImage quick split (-fq quick) without waiting for full PAIR sync [SI]")
+	fs.BoolVar(&cleanupGroups, "cleanup-groups", false, "Delete temporary copy/device groups after --simplex unpair [SI]")
 	fs.BoolVar(&simplex, "simplex", false, "Unpair/delete pair after split so target is an independent SMPL volume")
 	fs.BoolVar(&simplex, "unpair", false, "Alias for --simplex")
 	fs.BoolVar(&wait, "wait", true, "Wait until split/clone reaches steady state")
@@ -436,6 +447,7 @@ EXAMPLES
 		DevName:       siDev,
 		CopyPace:      copyPace,
 		QuickSplit:    quickSplit,
+		CleanupGroups: cleanupGroups,
 		Simplex:       simplex,
 		Wait:          wait,
 		Timeout:       cloneTimeout,
