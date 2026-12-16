@@ -1,13 +1,14 @@
 package output
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
-	"text/tabwriter"
+	"unicode/utf8"
 )
 
 // Format selects the output rendering mode.
@@ -67,27 +68,98 @@ func (p *Printer) WriteJSON(v any) error {
 	return enc.Encode(v)
 }
 
-// WriteTable writes an aligned header + rows table using text/tabwriter.
+// WriteTable writes an aligned header + rows table with ANSI-aware visible width
+// calculation so colored status badges never skew column alignment.
 func (p *Printer) WriteTable(headers []string, rows [][]string) error {
-	tw := tabwriter.NewWriter(p.Out, 0, 4, 2, ' ', 0)
+	cols := len(headers)
+	for _, r := range rows {
+		if len(r) > cols {
+			cols = len(r)
+		}
+	}
+	if cols == 0 {
+		return nil
+	}
+
+	widths := make([]int, cols)
+	for i, h := range headers {
+		if w := visibleWidth(h); w > widths[i] {
+			widths[i] = w
+		}
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			if w := visibleWidth(cell); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+
+	bw := bufio.NewWriter(p.Out)
+	writeRow := func(cells []string) error {
+		for i := 0; i < len(cells); i++ {
+			if i > 0 {
+				if _, err := bw.WriteString("  "); err != nil {
+					return err
+				}
+			}
+			if _, err := bw.WriteString(cells[i]); err != nil {
+				return err
+			}
+			if i < len(cells)-1 {
+				pad := widths[i] - visibleWidth(cells[i])
+				for range pad {
+					if err := bw.WriteByte(' '); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return bw.WriteByte('\n')
+	}
+
 	if len(headers) > 0 {
-		if _, err := fmt.Fprintln(tw, strings.Join(headers, "\t")); err != nil {
+		if err := writeRow(headers); err != nil {
 			return err
 		}
 		sep := make([]string, len(headers))
 		for i, h := range headers {
-			sep[i] = strings.Repeat("-", len(h))
+			sep[i] = strings.Repeat("-", visibleWidth(h))
 		}
-		if _, err := fmt.Fprintln(tw, strings.Join(sep, "\t")); err != nil {
+		if err := writeRow(sep); err != nil {
 			return err
 		}
 	}
 	for _, row := range rows {
-		if _, err := fmt.Fprintln(tw, strings.Join(row, "\t")); err != nil {
+		if err := writeRow(row); err != nil {
 			return err
 		}
 	}
-	return tw.Flush()
+	return bw.Flush()
+}
+
+// visibleWidth returns the display rune width of s excluding ANSI CSI sequences (\x1b[...m).
+func visibleWidth(s string) int {
+	if !strings.ContainsRune(s, '\x1b') {
+		return utf8.RuneCountInString(s)
+	}
+	width := 0
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			end := i + 2
+			for end < len(s) && s[end] != 'm' {
+				end++
+			}
+			if end < len(s) && s[end] == 'm' {
+				i = end + 1
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		width++
+		i += size
+	}
+	return width
 }
 
 // Badge colorizes a status string when terminal color is enabled.

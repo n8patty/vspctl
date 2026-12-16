@@ -127,12 +127,32 @@ func InstanceFromFilename(name string) (int, bool) {
 	return inst, true
 }
 
+func containsWhitespace(s string) bool {
+	return strings.ContainsAny(s, " \t\r\n")
+}
+
+func isHexByte(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // FormatIPCMD normalizes an IP or host[:port] into Linux Hitachi CCI virtual
 // IP command device syntax: `\\.\IPCMD-<host>-<port>`.
 func FormatIPCMD(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", fmt.Errorf("empty IPCMD address")
+	}
+	if containsWhitespace(s) {
+		return "", fmt.Errorf("IPCMD address %q must not contain whitespace or newlines", raw)
 	}
 	if strings.HasPrefix(s, `\\.\IPCMD-`) {
 		rest := strings.TrimPrefix(s, `\\.\IPCMD-`)
@@ -166,21 +186,56 @@ func FormatIPCMD(raw string) (string, error) {
 }
 
 // ParseLDEVSpec parses a CLI flag value "group:dev_name:serial:ldev_id[:mirror_id]"
-// into an LDEVEntry.
+// into an LDEVEntry, supporting both 0xHHHH/decimal and Hitachi CU:LDEV (HH:HH)
+// notation (e.g., "dbgrp:vol01:560123:10:0A" or "dbgrp:vol01:560123:10:0A:2").
 func ParseLDEVSpec(spec string) (LDEVEntry, error) {
-	parts := strings.Split(spec, ":")
-	if len(parts) < 4 || len(parts) > 5 {
+	if containsWhitespace(strings.TrimSpace(spec)) {
+		return LDEVEntry{}, fmt.Errorf("HORCM_LDEV entry %q must not contain whitespace", spec)
+	}
+	parts := strings.Split(strings.TrimSpace(spec), ":")
+	var e LDEVEntry
+	switch len(parts) {
+	case 4:
+		e = LDEVEntry{
+			DevGroup: parts[0],
+			DevName:  parts[1],
+			Serial:   parts[2],
+			LDEVID:   parts[3],
+		}
+	case 5:
+		// Detect Hitachi CU:LDEV colon notation (e.g., 10:0A) without MU#.
+		if isHexByte(parts[3]) && isHexByte(parts[4]) {
+			e = LDEVEntry{
+				DevGroup: parts[0],
+				DevName:  parts[1],
+				Serial:   parts[2],
+				LDEVID:   parts[3] + ":" + parts[4],
+			}
+		} else {
+			e = LDEVEntry{
+				DevGroup: parts[0],
+				DevName:  parts[1],
+				Serial:   parts[2],
+				LDEVID:   parts[3],
+				MirrorID: parts[4],
+			}
+		}
+	case 6:
+		// Hitachi CU:LDEV notation WITH MU# (e.g., group:dev:serial:10:0A:2).
+		if !isHexByte(parts[3]) || !isHexByte(parts[4]) {
+			return LDEVEntry{}, fmt.Errorf("invalid HORCM_LDEV entry %q (expected CU:LDEV hex bytes before MU#)", spec)
+		}
+		e = LDEVEntry{
+			DevGroup: parts[0],
+			DevName:  parts[1],
+			Serial:   parts[2],
+			LDEVID:   parts[3] + ":" + parts[4],
+			MirrorID: parts[5],
+		}
+	default:
 		return LDEVEntry{}, fmt.Errorf("invalid HORCM_LDEV entry %q (expected group:dev_name:serial:ldev_id[:mu])", spec)
 	}
-	e := LDEVEntry{
-		DevGroup: strings.TrimSpace(parts[0]),
-		DevName:  strings.TrimSpace(parts[1]),
-		Serial:   strings.TrimSpace(parts[2]),
-		LDEVID:   strings.TrimSpace(parts[3]),
-	}
-	if len(parts) == 5 {
-		e.MirrorID = strings.TrimSpace(parts[4])
-	}
+
 	if e.DevGroup == "" || e.DevName == "" || e.Serial == "" || e.LDEVID == "" {
 		return LDEVEntry{}, fmt.Errorf("incomplete HORCM_LDEV entry %q", spec)
 	}
@@ -209,11 +264,11 @@ func (c Config) Validate() error {
 	if c.Instance < 0 || c.Instance > MaxInstance {
 		return fmt.Errorf("instance %d out of range (0..%d)", c.Instance, MaxInstance)
 	}
-	if strings.TrimSpace(c.Mon.IPAddress) == "" {
-		return fmt.Errorf("HORCM_MON ip_address is required")
+	if strings.TrimSpace(c.Mon.IPAddress) == "" || containsWhitespace(c.Mon.IPAddress) {
+		return fmt.Errorf("HORCM_MON ip_address is required and must not contain whitespace")
 	}
-	if strings.TrimSpace(c.Mon.Service) == "" {
-		return fmt.Errorf("HORCM_MON service/port is required")
+	if strings.TrimSpace(c.Mon.Service) == "" || containsWhitespace(c.Mon.Service) {
+		return fmt.Errorf("HORCM_MON service/port is required and must not contain whitespace")
 	}
 	if c.Mon.Poll <= 0 {
 		return fmt.Errorf("HORCM_MON poll must be > 0")
@@ -221,8 +276,14 @@ func (c Config) Validate() error {
 	if c.Mon.Timeout <= 0 {
 		return fmt.Errorf("HORCM_MON timeout must be > 0")
 	}
-	if len(c.FlatCmdDevices()) == 0 {
+	devs := c.FlatCmdDevices()
+	if len(devs) == 0 {
 		return fmt.Errorf("HORCM_CMD requires at least one command device or IPCMD endpoint")
+	}
+	for _, d := range devs {
+		if containsWhitespace(d) {
+			return fmt.Errorf("HORCM_CMD device %q must not contain whitespace", d)
+		}
 	}
 	return nil
 }
@@ -499,4 +560,106 @@ func resolveOwner(ownerUser, ownerGroup string) (int, int, error) {
 		gid = v
 	}
 	return uid, gid, nil
+}
+
+// RenamePairInFile renames a pair's dev_name inside the HORCM_LDEV or HORCM_DEV
+// section of a horcm<N>.conf file while preserving comments, formatting, file
+// permissions, and ownership. Returns the matched LDEV string (if present) and
+// the updated file content. When dryRun is true, the file is not modified.
+func RenamePairInFile(path, group, oldName, newName, ownerUser string, dryRun bool) (ldev string, updated string, err error) {
+	if strings.TrimSpace(group) == "" || strings.TrimSpace(oldName) == "" || strings.TrimSpace(newName) == "" {
+		return "", "", fmt.Errorf("group, oldName, and newName are required")
+	}
+	if containsWhitespace(group) || containsWhitespace(oldName) || containsWhitespace(newName) {
+		return "", "", fmt.Errorf("group, oldName, and newName must not contain whitespace or newlines")
+	}
+	if oldName == newName {
+		return "", "", fmt.Errorf("old and new pair names are identical (%q)", oldName)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("read %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	lines := strings.Split(string(raw), "\n")
+	var section string
+	matchedLine := -1
+	matchedLDEV := ""
+
+	for i, origLine := range lines {
+		code := origLine
+		if idx := strings.IndexByte(code, '#'); idx >= 0 {
+			code = code[:idx]
+		}
+		trimmed := strings.TrimSpace(code)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) == 1 && strings.HasPrefix(fields[0], "HORCM_") {
+			section = fields[0]
+			continue
+		}
+		if section != "HORCM_LDEV" && section != "HORCM_DEV" {
+			continue
+		}
+		if len(fields) < 4 || fields[0] != group {
+			continue
+		}
+		if fields[1] == newName {
+			return "", "", fmt.Errorf("pair name %q already exists in group %q in %s (line %d)", newName, group, path, i+1)
+		}
+		if fields[1] == oldName {
+			if matchedLine >= 0 {
+				return "", "", fmt.Errorf("duplicate pair entry %s/%s in %s (lines %d and %d)", group, oldName, path, matchedLine+1, i+1)
+			}
+			matchedLine = i
+			matchedLDEV = fields[3]
+		}
+	}
+
+	if matchedLine < 0 {
+		return "", "", fmt.Errorf("pair %s/%s not found in HORCM_LDEV/HORCM_DEV of %s", group, oldName, path)
+	}
+
+	// Replace only the second token (dev_name) on matchedLine while preserving leading/trailing whitespace and inline comments.
+	lines[matchedLine] = replaceSecondToken(lines[matchedLine], oldName, newName)
+	newContent := strings.Join(lines, "\n")
+
+	if !dryRun {
+		owner := ownerUser
+		if owner == "" {
+			owner = fileOwnerName(info)
+		}
+		if err := WriteAtomic(path, newContent, info.Mode().Perm(), owner, ""); err != nil {
+			return "", "", err
+		}
+	}
+
+	return matchedLDEV, newContent, nil
+}
+
+func replaceSecondToken(line, oldTok, newTok string) string {
+	// Skip leading whitespace.
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	// Skip first token (dev_group).
+	for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	// Skip whitespace between token 1 and token 2.
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if strings.HasPrefix(line[i:], oldTok) {
+		return line[:i] + newTok + line[i+len(oldTok):]
+	}
+	return line
 }

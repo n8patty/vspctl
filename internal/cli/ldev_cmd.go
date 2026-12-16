@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -227,11 +228,24 @@ EXAMPLES
 	wg.Wait()
 
 	results := make([]*cci.CreateLDEVResult, 0, len(targets))
+	var batchErrs []error
 	for _, b := range batch {
 		if b.err != nil {
-			return b.err
+			batchErrs = append(batchErrs, b.err)
+			continue
 		}
 		results = append(results, b.res)
+	}
+	if len(batchErrs) > 0 {
+		if len(results) > 0 {
+			created := make([]string, 0, len(results))
+			for _, r := range results {
+				created = append(created, r.LDEVHex)
+			}
+			fmt.Fprintf(a.Stderr, "warn: %d/%d LDEV(s) succeeded before batch errors (%s)\n",
+				len(results), len(targets), strings.Join(created, ", "))
+		}
+		return errors.Join(batchErrs...)
 	}
 
 	p := a.printer(g)

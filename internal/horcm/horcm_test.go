@@ -311,6 +311,56 @@ func TestInitAndStart(t *testing.T) {
 	}
 }
 
+func TestRenamePairInFile(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "horcm100.conf")
+	orig := `# Header comment
+HORCM_MON
+localhost 11100 1000 3000
+
+HORCM_CMD
+\\.\IPCMD-10.20.30.40-31001
+
+HORCM_LDEV
+#dev_group dev_name Serial# CU:LDEV
+ora_tc	vol01	560123	10:0A # keep inline comment
+ora_tc	vol02	560123	10:0B
+`
+	if err := os.WriteFile(path, []byte(orig), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	curUser, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuse collision with existing name.
+	if _, _, err := RenamePairInFile(path, "ora_tc", "vol01", "vol02", curUser.Username, false); err == nil {
+		t.Error("expected duplicate name error")
+	}
+
+	// Successful rename preserves comments & updates dev_name.
+	ldev, _, err := RenamePairInFile(path, "ora_tc", "vol01", "prod_db_01", curUser.Username, false)
+	if err != nil {
+		t.Fatalf("RenamePairInFile failed: %v", err)
+	}
+	if ldev != "10:0A" {
+		t.Errorf("ldev = %q, want 10:0A", ldev)
+	}
+	gotBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if !strings.Contains(got, "ora_tc\tprod_db_01\t560123\t10:0A # keep inline comment") {
+		t.Errorf("unexpected renamed horcm.conf:\n%s", got)
+	}
+	if !strings.Contains(got, "# Header comment") {
+		t.Errorf("header comment lost:\n%s", got)
+	}
+}
+
 func BenchmarkAudit100Configs500Procs(b *testing.B) {
 	tmp := b.TempDir()
 	confDir := filepath.Join(tmp, "etc")

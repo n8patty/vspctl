@@ -92,17 +92,45 @@ type SnapshotPair struct {
 	SplitTime  string `json:"split_time,omitempty"`
 }
 
-// PairInfo represents a parsed row from `pairdisplay -fx`.
+// PairInfo represents a parsed row from `pairdisplay -fx` / `pairdisplay -fcx`.
 type PairInfo struct {
-	Group      string `json:"group"`
-	PairVol    string `json:"pair_vol"`
-	Location   string `json:"location"` // L or R
-	Serial     string `json:"serial"`
-	LDEV       string `json:"ldev"`
-	Role       string `json:"role"`   // P-VOL or S-VOL
-	Status     string `json:"status"` // PAIR, COPY, PSUS, SMPL, PSUE
-	PairedLDEV string `json:"paired_ldev"`
-	CopyPct    int    `json:"copy_pct"`
+	Group        string `json:"group"`
+	PairVol      string `json:"pair_vol"`
+	Location     string `json:"location"` // L or R
+	Serial       string `json:"serial"`
+	LDEV         string `json:"ldev"`
+	Role         string `json:"role"`   // P-VOL, S-VOL, or SMPL
+	Status       string `json:"status"` // PAIR, COPY, PSUS, SMPL, PSUE
+	Fence        string `json:"fence,omitempty"`
+	CopyPct      int    `json:"copy_pct"`
+	RemoteSerial string `json:"remote_serial,omitempty"`
+	PairedLDEV   string `json:"paired_ldev,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+}
+
+// CopyGroupInfo represents a parsed row from `raidcom get copy_grp`.
+type CopyGroupInfo struct {
+	CopyGroup   string `json:"copy_group"`
+	DeviceGroup string `json:"device_group"`
+	MirrorID    string `json:"mirror_id,omitempty"`
+	JournalID   string `json:"journal_id,omitempty"`
+	Serial      string `json:"serial,omitempty"`
+}
+
+// DeviceGroupSummary represents a row from `raidcom get device_grp` (summary view).
+type DeviceGroupSummary struct {
+	DeviceGroup string `json:"device_group"`
+	Serial      string `json:"serial"`
+}
+
+// DeviceGroupMember represents a row from `raidcom get device_grp -device_grp_name <dg>`.
+type DeviceGroupMember struct {
+	DeviceGroup string    `json:"device_group"`
+	DeviceName  string    `json:"device_name"`
+	LDEVID      ldevid.ID `json:"ldev_id"`
+	LDEVHex     string    `json:"ldev_hex"`
+	LDEVColon   string    `json:"ldev_colon"`
+	Serial      string    `json:"serial"`
 }
 
 // HostGroupInfo represents a parsed row from `raidcom get host_grp`.
@@ -248,9 +276,8 @@ func ParseLDEVOutput(stdout string) ([]LDEVInfo, error) {
 
 		switch key {
 		case "LDEV":
-			// With `-fx`, Hitachi prints hex without 0x (e.g. "100a" or "00:10" or "0x100a").
-			// Try colon, 0x-prefixed hex, then bare hex if hex digits or 4-char padded.
-			id, err := parseRaidcomLDEVField(val)
+			// With `-fx`, Hitachi prints hex without 0x (e.g., "1000", "0010", "100a", or "10:0a").
+			id, err := parseHexLDEVField(val)
 			if err == nil {
 				cur.LDEVID = id
 				cur.LDEVHex = id.Hex()
@@ -313,6 +340,25 @@ func ParseLDEVOutput(stdout string) ([]LDEVInfo, error) {
 	return list, nil
 }
 
+// parseHexLDEVField parses LDEV identifiers emitted by `-fx` commands where
+// bare values (such as "1000", "0010", or "100a") are always hexadecimal.
+func parseHexLDEVField(val string) (ldevid.ID, error) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return 0, fmt.Errorf("empty LDEV field")
+	}
+	if strings.Contains(v, ":") || strings.HasPrefix(v, "0x") || strings.HasPrefix(v, "0X") {
+		return ldevid.Parse(v)
+	}
+	n, err := strconv.ParseUint(v, 16, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid hex LDEV field %q: %w", val, err)
+	}
+	return ldevid.ID(n), nil
+}
+
+// parseRaidcomLDEVField parses LDEV identifiers from non-`-fx` commands (such as
+// `command_status` ID) which may be 0x-prefixed hex, CU:LDEV, decimal, or bare hex with a-f.
 func parseRaidcomLDEVField(val string) (ldevid.ID, error) {
 	v := strings.TrimSpace(val)
 	if v == "" {
@@ -321,7 +367,6 @@ func parseRaidcomLDEVField(val string) (ldevid.ID, error) {
 	if strings.Contains(v, ":") || strings.HasPrefix(v, "0x") || strings.HasPrefix(v, "0X") {
 		return ldevid.Parse(v)
 	}
-	// Under `-fx`, `raidcom get ldev` prints 4-digit hex (e.g. "0010" or "100a").
 	hasHexLetter := false
 	for i := 0; i < len(v); i++ {
 		c := v[i]
@@ -330,7 +375,7 @@ func parseRaidcomLDEVField(val string) (ldevid.ID, error) {
 			break
 		}
 	}
-	if hasHexLetter || (len(v) == 4 && v[0] == '0') {
+	if hasHexLetter {
 		n, err := strconv.ParseUint(v, 16, 16)
 		if err == nil {
 			return ldevid.ID(n), nil
@@ -466,11 +511,12 @@ func ParseSnapshotOutput(stdout string) ([]SnapshotPair, error) {
 	return pairs, scanner.Err()
 }
 
-// ParsePairDisplayOutput parses `pairdisplay -fx` rows.
-// Standard layout:
-// Group  PairVol(L/R) (Port#,TID,LU),Seq#,LDEV#.P/S,Status,Fence,Seq#,P-LDEV# M
-// or tabular whitespace columns:
-// Group  PairVol  L/R  Port#  TID  LU  Seq#  LDEV#  P/S  Status  %  Seq#  P-LDEV#  M
+// ParsePairDisplayOutput parses `pairdisplay -fx` / `-fcx` / `-CLI` rows across
+// TrueCopy, Universal Replicator, and ShadowImage output layouts, including:
+//   - Classic `-fcx`: `oradb vol01(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 200a -`
+//   - Classic `-fx`:  `oradb vol01(L) (CL1-A , 0, 0) 560123 100a..P-VOL PAIR NEVER , 560999 200a -`
+//   - Simplex row:    `oradb vol01(L) (CL1-A,0,0) 560123 100a..SMPL ---- ------ - ---- -`
+//   - Tabular:        `sigrp vol01 L CL1-A 0 1 560123 100a P-VOL PSUS 100 560123 200a -`
 func ParsePairDisplayOutput(stdout string) ([]PairInfo, error) {
 	var pairs []PairInfo
 	scanner := bufio.NewScanner(strings.NewReader(stdout))
@@ -479,15 +525,28 @@ func ParsePairDisplayOutput(stdout string) ([]PairInfo, error) {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 10 {
+		if strings.HasPrefix(line, "Group ") || strings.HasPrefix(line, "Group\t") {
+			continue
+		}
+
+		// Split joined `LDEV#..P-VOL` / `LDEV#..S-VOL` / `LDEV#..SMPL` tokens and drop comma separators.
+		normalized := strings.ReplaceAll(line, "..", " ")
+		rawFields := strings.Fields(normalized)
+		fields := make([]string, 0, len(rawFields))
+		for _, f := range rawFields {
+			f = strings.Trim(f, ",")
+			if f != "" {
+				fields = append(fields, f)
+			}
+		}
+		if len(fields) < 6 {
 			continue
 		}
 		if strings.EqualFold(fields[0], "Group") {
 			continue
 		}
 
-		// Locate P-VOL / S-VOL / SMPL role column dynamically to handle minor CCI variations.
+		// Locate P-VOL / S-VOL / SMPL role column dynamically.
 		roleIdx := -1
 		for i, f := range fields {
 			u := strings.ToUpper(f)
@@ -496,32 +555,212 @@ func ParsePairDisplayOutput(stdout string) ([]PairInfo, error) {
 				break
 			}
 		}
-		if roleIdx < 2 || roleIdx+1 >= len(fields) {
+		if roleIdx < 4 {
 			continue
 		}
 
+		pairVol := fields[1]
+		loc := ""
+		if strings.HasSuffix(pairVol, "(L)") {
+			pairVol = strings.TrimSuffix(pairVol, "(L)")
+			loc = "L"
+		} else if strings.HasSuffix(pairVol, "(R)") {
+			pairVol = strings.TrimSuffix(pairVol, "(R)")
+			loc = "R"
+		} else if len(fields) > 2 && (fields[2] == "L" || fields[2] == "R") {
+			loc = fields[2]
+		}
+
+		role := strings.ToUpper(fields[roleIdx])
 		info := PairInfo{
 			Group:    fields[0],
-			PairVol:  fields[1],
-			Location: fields[2],
+			PairVol:  pairVol,
+			Location: loc,
 			Serial:   fields[roleIdx-2],
 			LDEV:     fields[roleIdx-1],
-			Role:     fields[roleIdx],
-			Status:   fields[roleIdx+1],
+			Role:     role,
 		}
-		if roleIdx+2 < len(fields) {
-			if pct, err := strconv.Atoi(fields[roleIdx+2]); err == nil {
+
+		tailIdx := roleIdx + 1
+		if role == "SMPL" {
+			info.Status = "SMPL"
+			// Skip placeholder "----" status if present.
+			if tailIdx < len(fields) && strings.Trim(fields[tailIdx], "-") == "" {
+				tailIdx++
+			}
+		} else if tailIdx < len(fields) {
+			info.Status = fields[tailIdx]
+			tailIdx++
+		}
+
+		// Parse remaining tail tokens positionally:
+		//   [Fence] [<%|->] [RemoteSeq#] <P-LDEV#> [Mode]
+		// Positional parsing guarantees a small P-LDEV# (e.g. "42" or "100") is never
+		// misread as CopyPct when `-fx` omits `%` or `%` is "-".
+		tail := fields[tailIdx:]
+		if len(tail) > 0 && isFenceToken(strings.ToUpper(tail[0])) {
+			if strings.Trim(tail[0], "-") != "" {
+				info.Fence = strings.ToUpper(tail[0])
+			}
+			tail = tail[1:]
+		}
+		if len(tail) >= 2 && isModeToken(tail[len(tail)-1]) {
+			info.Mode = tail[len(tail)-1]
+			tail = tail[:len(tail)-1]
+		}
+
+		switch len(tail) {
+		case 1:
+			info.PairedLDEV = tail[0]
+		case 2:
+			// Either [<%|->, <P-LDEV#>] or [<RemoteSeq#>, <P-LDEV#>].
+			// Array serial numbers are 5+ digits; copy percentages are 0..100 (<= 3 chars) or "-".
+			if tail[0] == "-" {
+				info.PairedLDEV = tail[1]
+			} else if pct, ok := parseCopyPct(tail[0]); ok {
 				info.CopyPct = pct
+				info.PairedLDEV = tail[1]
+			} else {
+				info.RemoteSerial = tail[0]
+				info.PairedLDEV = tail[1]
+			}
+		default:
+			if len(tail) >= 3 {
+				if pct, ok := parseCopyPct(tail[0]); ok {
+					info.CopyPct = pct
+				}
+				info.RemoteSerial = tail[len(tail)-2]
+				info.PairedLDEV = tail[len(tail)-1]
 			}
 		}
-		if roleIdx+4 < len(fields) {
-			info.PairedLDEV = fields[roleIdx+4]
-		} else if roleIdx+3 < len(fields) {
-			info.PairedLDEV = fields[roleIdx+3]
-		}
+
 		pairs = append(pairs, info)
 	}
 	return pairs, scanner.Err()
+}
+
+func parseCopyPct(tok string) (int, bool) {
+	if len(tok) == 0 || len(tok) > 3 {
+		return 0, false
+	}
+	pct, err := strconv.Atoi(tok)
+	if err != nil || pct < 0 || pct > 100 {
+		return 0, false
+	}
+	return pct, true
+}
+
+func isFenceToken(u string) bool {
+	switch u {
+	case "NEVER", "DATA", "STATUS", "ASYNC", "------", "-----", "----":
+		return true
+	}
+	return false
+}
+
+func isModeToken(tok string) bool {
+	if tok == "-" || tok == "E" || tok == "W" || tok == "S" || tok == "G" {
+		return true
+	}
+	return len(tok) == 4 && strings.Contains(tok, "-")
+}
+
+// ParseCopyGroupOutput parses `raidcom get copy_grp` output.
+// Format: COPY_GROUP  LDEV_GROUP  MU#  JID#  Serial#
+func ParseCopyGroupOutput(stdout string) ([]CopyGroupInfo, error) {
+	var groups []CopyGroupInfo
+	scanner := bufio.NewScanner(strings.NewReader(stdout))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "COPY_GROUP") || strings.EqualFold(fields[0], "GROUP") {
+			continue
+		}
+		cg := CopyGroupInfo{
+			CopyGroup:   fields[0],
+			DeviceGroup: fields[1],
+		}
+		switch len(fields) {
+		case 3:
+			cg.Serial = fields[2]
+		case 4:
+			cg.MirrorID = fields[2]
+			cg.Serial = fields[3]
+		default:
+			cg.MirrorID = fields[2]
+			cg.JournalID = fields[3]
+			cg.Serial = fields[4]
+		}
+		groups = append(groups, cg)
+	}
+	return groups, scanner.Err()
+}
+
+// ParseDeviceGroupListOutput parses `raidcom get device_grp` (summary view).
+// Format: LDEV_GROUP  Serial#
+func ParseDeviceGroupListOutput(stdout string) ([]DeviceGroupSummary, error) {
+	var groups []DeviceGroupSummary
+	scanner := bufio.NewScanner(strings.NewReader(stdout))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "LDEV_GROUP") || strings.EqualFold(fields[0], "GROUP") {
+			continue
+		}
+		groups = append(groups, DeviceGroupSummary{
+			DeviceGroup: fields[0],
+			Serial:      fields[1],
+		})
+	}
+	return groups, scanner.Err()
+}
+
+// ParseDeviceGroupMembersOutput parses `raidcom get device_grp -device_grp_name <dg>`.
+// Format: LDEV_GROUP  LDEV_NAME  LDEV#  Serial#
+func ParseDeviceGroupMembersOutput(stdout string) ([]DeviceGroupMember, error) {
+	var members []DeviceGroupMember
+	scanner := bufio.NewScanner(strings.NewReader(stdout))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "LDEV_GROUP") || strings.EqualFold(fields[0], "GROUP") {
+			continue
+		}
+		// `raidcom get device_grp` (without -fx) prints decimal LDEVs; ldevid.Parse handles decimal, 0x-hex, and CU:LDEV.
+		id, err := ldevid.Parse(fields[2])
+		m := DeviceGroupMember{
+			DeviceGroup: fields[0],
+			DeviceName:  fields[1],
+			Serial:      fields[3],
+		}
+		if err == nil {
+			m.LDEVID = id
+			m.LDEVHex = id.Hex()
+			m.LDEVColon = id.Colon()
+		} else {
+			m.LDEVHex = fields[2]
+		}
+		members = append(members, m)
+	}
+	return members, scanner.Err()
 }
 
 // ParseHostGroupOutput parses `raidcom get host_grp` output.

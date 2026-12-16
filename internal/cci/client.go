@@ -1,17 +1,28 @@
 package cci
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/n8patty/vspctl/internal/execx"
+	"github.com/n8patty/vspctl/internal/horcm"
 	"github.com/n8patty/vspctl/internal/ldevid"
 )
+
+var globalPlanSeq atomic.Uint64
+
+type plannedEntry struct {
+	seq uint64
+	cmd string
+}
 
 // Client wraps Hitachi CCI (raidcom, pair*, raidqry) commands for a single HORCM instance.
 type Client struct {
@@ -24,7 +35,7 @@ type Client struct {
 	DryRun       bool
 
 	mu              sync.Mutex
-	plannedCommands []string
+	plannedCommands []plannedEntry
 }
 
 // ClientConfig holds options for constructing a CCI Client.
@@ -64,13 +75,37 @@ func (c *Client) PlannedCommands() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]string, len(c.plannedCommands))
-	copy(out, c.plannedCommands)
+	for i, e := range c.plannedCommands {
+		out[i] = e.cmd
+	}
+	return out
+}
+
+// MergePlannedCommands returns commands across multiple clients in exact chronological execution order.
+func MergePlannedCommands(clients ...*Client) []string {
+	var entries []plannedEntry
+	for _, c := range clients {
+		if c == nil {
+			continue
+		}
+		c.mu.Lock()
+		entries = append(entries, c.plannedCommands...)
+		c.mu.Unlock()
+	}
+	slices.SortFunc(entries, func(a, b plannedEntry) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.cmd
+	}
 	return out
 }
 
 func (c *Client) recordPlanned(spec execx.CommandSpec) {
+	seq := globalPlanSeq.Add(1)
 	c.mu.Lock()
-	c.plannedCommands = append(c.plannedCommands, spec.FormatCommand())
+	c.plannedCommands = append(c.plannedCommands, plannedEntry{seq: seq, cmd: spec.FormatCommand()})
 	c.mu.Unlock()
 }
 
@@ -104,17 +139,24 @@ func (c *Client) Raidcom(ctx context.Context, args ...string) (execx.Result, err
 
 // PairCmd runs a HORCM pair command (paircreate, pairsplit, pairevtwait, pairdisplay).
 // When mrcf is true, HORCC_MRCF=1 is exported (required for ShadowImage in-system replication).
+// When mrcf is false, HORCC_MRCF is explicitly unset so an ambient shell variable cannot hijack TrueCopy/UR commands.
 func (c *Client) PairCmd(ctx context.Context, bin string, mrcf bool, args ...string) (execx.Result, error) {
 	fullArgs := make([]string, 0, len(args)+1)
 	fullArgs = append(fullArgs, args...)
 	fullArgs = append(fullArgs, c.instanceFlag())
 
+	var unset []string
+	if !mrcf {
+		unset = []string{"HORCC_MRCF"}
+	}
+
 	spec := execx.CommandSpec{
-		Name:   bin,
-		Args:   fullArgs,
-		Env:    c.baseEnv(mrcf),
-		User:   c.User,
-		ExecAs: c.ExecAs,
+		Name:     bin,
+		Args:     fullArgs,
+		Env:      c.baseEnv(mrcf),
+		UnsetEnv: unset,
+		User:     c.User,
+		ExecAs:   c.ExecAs,
 	}
 	return c.exec(ctx, spec)
 }
@@ -340,12 +382,12 @@ func (c *Client) Logout(ctx context.Context) error {
 	return err
 }
 
-// ParseInstanceFromEnv resolves the HORCM instance from an explicit flag value
+// ResolveInstance resolves the HORCM instance from an explicit flag value
 // or falls back to the HORCMINST environment variable.
 func ResolveInstance(flagVal int, flagSet bool, envLookup func(string) string) (int, error) {
 	if flagSet {
-		if flagVal < 0 {
-			return 0, fmt.Errorf("invalid HORCM instance %d (must be >= 0)", flagVal)
+		if flagVal < 0 || flagVal > horcm.MaxInstance {
+			return 0, fmt.Errorf("invalid HORCM instance %d (valid range: 0..%d)", flagVal, horcm.MaxInstance)
 		}
 		return flagVal, nil
 	}
@@ -357,8 +399,8 @@ func ResolveInstance(flagVal int, flagSet bool, envLookup func(string) string) (
 		return 0, fmt.Errorf("HORCM instance required: pass -I / --instance or set HORCMINST")
 	}
 	v, err := strconv.Atoi(raw)
-	if err != nil || v < 0 {
-		return 0, fmt.Errorf("invalid HORCMINST=%q", raw)
+	if err != nil || v < 0 || v > horcm.MaxInstance {
+		return 0, fmt.Errorf("invalid HORCMINST=%q (valid range: 0..%d)", raw, horcm.MaxInstance)
 	}
 	return v, nil
 }

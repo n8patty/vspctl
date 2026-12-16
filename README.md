@@ -87,7 +87,37 @@ vspctl clone -I 100 --source 0x1000 --target 0x2000 --snap-pool 1 \
 vspctl clone -I 100 --method si --group si_db_grp --simplex
 ```
 
-### 5. Additional Operations
+### 5. TrueCopy Pairs, Copy Groups, Device Groups, and Pair Renaming
+
+```bash
+# Create a TrueCopy pair for an existing group (with optional --wait for PAIR sync)
+vspctl pair create -I 100 --group ora_tc --dev vol01 --fence never --wait
+
+# Full end-to-end TrueCopy setup across primary (-I 100) and secondary (-R 200) arrays
+vspctl pair create -I 100 -R 200 --group ora_tc --dev vol01 \
+  --pvol 0x1000 --svol 0x2000 --create-copy-group --fence data --pace 5
+
+# View pairs (single group, specific LDEV, or auto-discover all groups concurrently)
+vspctl pair list -I 100 --group ora_tc
+vspctl pair list -I 100 --all --status PSUS,PSUE
+vspctl pair list -I 100 --ldev 0x1000 --local
+
+# View / manage copy groups and device groups
+vspctl copygroup list -I 100 --with-pairs          # alias: cg
+vspctl copygroup create -I 100 --name ora_tc --dg ora_dg_p --mu 0
+vspctl devicegroup list -I 100 --expand            # alias: dg
+vspctl devicegroup add -I 100 --name ora_dg_p --dev vol01 --ldev 0x1000
+
+# Rename a pair in lockstep across primary & secondary device groups (+ optional LDEV nickname)
+vspctl pair rename -I 100 -R 200 --dg ora_dg_p --remote-dg ora_dg_s \
+  --group ora_tc --old vol01 --new prod_ora_01 --rename-ldev
+
+# Or rename a pair inside HORCM_LDEV of horcm<N>.conf (preserving comments & dsan001 ownership)
+vspctl pair rename --mode horcm-conf -I 100 -R 200 --group ora_tc \
+  --old vol01 --new prod_ora_01 --restart
+```
+
+### 6. Additional Operations
 
 ```bash
 # HORCM lifecycle (as dsan001)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,6 +131,12 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "clone":
 		// Convenient top-level alias for `vspctl ldev clone`.
 		runErr = a.runLDEVClone(ctx, g, subArgs)
+	case "pair", "pairs", "tc":
+		runErr = a.runPair(ctx, g, subArgs)
+	case "copygroup", "copy-group", "copy_grp", "cg":
+		runErr = a.runCopyGroup(ctx, g, subArgs)
+	case "devicegroup", "device-group", "device_grp", "dg":
+		runErr = a.runDeviceGroup(ctx, g, subArgs)
 	case "pool", "pools":
 		runErr = a.runPool(ctx, g, subArgs)
 	case "hostgroup", "hg":
@@ -219,6 +226,22 @@ COMMANDS
     unmap       Unmap an LDEV from one or more ports / host groups
 
   clone       Shortcut for "vspctl ldev clone"
+
+  pair        Manage TrueCopy & replication pairs [aliases: pairs, tc]
+    create      Create a TrueCopy pair (existing group or full dynamic PVOL/SVOL setup)
+    list        View pairs for a group, LDEV, or all groups concurrently
+    rename      Rename a pair in array device group(s) (lockstep) or horcm.conf
+
+  copygroup   Manage array copy groups [aliases: cg, copy-group]
+    list        List copy groups (optionally enriched with live pair status)
+    create      Create a copy group binding 1 (TC/UR) or 2 (SI) device groups
+    delete      Delete a copy group
+
+  devicegroup Manage array device groups [aliases: dg, device-group]
+    list        List device groups or members (supports --expand concurrently)
+    add         Add an LDEV to a device group under a device name
+    remove      Remove an LDEV from a device group
+
   pool        Inspect DP/HTI pools (list)
   hostgroup   Inspect host groups and LUN mappings (list, luns) [alias: hg]
   array       Inspect storage arrays and manage CCI sessions (info, login, logout)
@@ -287,8 +310,8 @@ func parseLeadingGlobalFlags(args []string, g *GlobalFlags) ([]string, bool, err
 				return nil, false, err
 			}
 			d, err := time.ParseDuration(val)
-			if err != nil {
-				return nil, false, fmt.Errorf("invalid --timeout %q: %w", val, err)
+			if err != nil || d <= 0 {
+				return nil, false, fmt.Errorf("invalid --timeout %q (must be a positive duration, e.g. 60s)", val)
 			}
 			g.Timeout = d
 			i = next
@@ -371,9 +394,13 @@ func (f *intFlag) String() string {
 }
 
 func (f *intFlag) Set(s string) error {
-	var v int
-	if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &v); err != nil {
+	trimmed := strings.TrimSpace(s)
+	v, err := strconv.Atoi(trimmed)
+	if err != nil {
 		return fmt.Errorf("invalid integer %q", s)
+	}
+	if v < 0 || v > horcm.MaxInstance {
+		return fmt.Errorf("instance %d out of valid range (0..%d)", v, horcm.MaxInstance)
 	}
 	f.val = v
 	f.set = true

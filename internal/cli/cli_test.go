@@ -146,3 +146,117 @@ func TestCLILDEVCreateAndCloneDryRun(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIPairCopyGroupAndDeviceGroup(t *testing.T) {
+	mock := &execx.MockRunner{
+		Handler: func(ctx context.Context, spec execx.CommandSpec) (execx.Result, error) {
+			joined := strings.Join(spec.Args, " ")
+			switch {
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get copy_grp"):
+				return execx.Result{Stdout: "COPY_GROUP LDEV_GROUP MU# JID# Serial#\nora_tc ora_dg_p 0 - 560123\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get device_grp -device_grp_name ora_dg_p"):
+				return execx.Result{Stdout: "LDEV_GROUP LDEV_NAME LDEV# Serial#\nora_dg_p vol01 0x100A 560123\n"}, nil
+			case spec.Name == "raidcom" && strings.HasPrefix(joined, "get device_grp"):
+				return execx.Result{Stdout: "LDEV_GROUP Serial#\nora_dg_p 560123\n"}, nil
+			case spec.Name == "pairdisplay":
+				return execx.Result{Stdout: "ora_tc vol01(L) (CL1-A,0,0) 560123 100a..P-VOL PAIR NEVER 100 200a -\n"}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Runner: mock,
+		Env:    func(string) string { return "" },
+	}
+
+	// 1. TrueCopy pair create (dynamic PVOL/SVOL + copy group, dry-run).
+	code := app.Run(context.Background(), []string{
+		"pair", "create",
+		"-I", "100", "-R", "200",
+		"--group", "ora_tc", "--dev", "vol01",
+		"--pvol", "0x1000", "--svol", "0x2000",
+		"--create-copy-group", "--fence", "data",
+		"--dry-run",
+	})
+	if code != 0 {
+		t.Fatalf("pair create exited %d: stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{"add device_grp", "add copy_grp", "paircreate -g ora_tc -d vol01 -f data -vl"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("pair create dry-run missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// 2. View pairs via `pair list`.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"pair", "list", "-I", "100", "--group", "ora_tc"})
+	if code != 0 {
+		t.Fatalf("pair list exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ora_tc") || !strings.Contains(stdout.String(), "PAIR") || !strings.Contains(stdout.String(), "NEVER") {
+		t.Errorf("unexpected pair list output:\n%s", stdout.String())
+	}
+
+	// 3. View copy groups with `--with-pairs`.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"cg", "list", "-I", "100", "--with-pairs"})
+	if code != 0 {
+		t.Fatalf("cg list exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ora_dg_p") || !strings.Contains(stdout.String(), "PAIR:1") {
+		t.Errorf("unexpected cg list output:\n%s", stdout.String())
+	}
+
+	// 4. View device groups expanded (`dg list --expand`).
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"dg", "list", "-I", "100", "--expand"})
+	if code != 0 {
+		t.Fatalf("dg list --expand exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "0x100A") || !strings.Contains(stdout.String(), "vol01") {
+		t.Errorf("unexpected dg list --expand output:\n%s", stdout.String())
+	}
+
+	// 5. Rename pair in device_grp mode.
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"pair", "rename", "-I", "100",
+		"--dg", "ora_dg_p", "--old", "vol01", "--new", "prod_db_01",
+	})
+	if code != 0 {
+		t.Fatalf("pair rename exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "prod_db_01") || !strings.Contains(stdout.String(), "0x100A") {
+		t.Errorf("unexpected pair rename output:\n%s", stdout.String())
+	}
+
+	// 6. Rename pair in horcm-conf mode.
+	tmp := t.TempDir()
+	confPath := filepath.Join(tmp, "horcm100.conf")
+	_ = os.WriteFile(confPath, []byte("HORCM_MON\nlocalhost 11100 1000 3000\nHORCM_CMD\n/dev/sdc\nHORCM_LDEV\nora_tc vol01 560123 10:0A\n"), 0o640)
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"pair", "rename",
+		"--mode", "horcm-conf",
+		"--conf", confPath,
+		"--group", "ora_tc",
+		"--old", "vol01",
+		"--new", "prod_db_01",
+		"--dry-run",
+	})
+	if code != 0 {
+		t.Fatalf("pair rename horcm-conf exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ora_tc/vol01 -> ora_tc/prod_db_01") {
+		t.Errorf("unexpected horcm-conf rename output:\n%s", stdout.String())
+	}
+}

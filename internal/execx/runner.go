@@ -40,13 +40,14 @@ const (
 
 // CommandSpec describes a subprocess invocation.
 type CommandSpec struct {
-	Name   string
-	Args   []string
-	Env    []string   // Additional KEY=VALUE entries merged over the base environment.
-	Dir    string     // Optional working directory.
-	User   string     // Optional target OS username (e.g., "dsan001").
-	ExecAs ExecAsMode // How to switch to User; defaults to ExecAsAuto.
-	Stdin  io.Reader  // Optional stdin payload.
+	Name     string
+	Args     []string
+	Env      []string   // Additional KEY=VALUE entries merged over the base environment.
+	UnsetEnv []string   // Environment variable names explicitly removed from the child process.
+	Dir      string     // Optional working directory.
+	User     string     // Optional target OS username (e.g., "dsan001").
+	ExecAs   ExecAsMode // How to switch to User; defaults to ExecAsAuto.
+	Stdin    io.Reader  // Optional stdin payload.
 }
 
 // FormatCommand renders a readable shell-safe command preview.
@@ -97,6 +98,8 @@ type OSRunner struct {
 	Verbose    bool
 	LogWriter  io.Writer
 	CurrentUID func() int // Injectable for tests; defaults to os.Geteuid.
+
+	logMu sync.Mutex
 }
 
 // NewOSRunner returns an OSRunner configured with standard Hitachi CCI paths.
@@ -150,7 +153,9 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (Result, error) {
 	}
 
 	if r.Verbose && r.LogWriter != nil {
+		r.logMu.Lock()
 		fmt.Fprintf(r.LogWriter, "+ %s\n", cmdLine)
+		r.logMu.Unlock()
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -192,7 +197,7 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (Result, error) {
 }
 
 func (r *OSRunner) buildCmd(ctx context.Context, resolvedBin string, spec CommandSpec) (*exec.Cmd, string, error) {
-	baseEnv := mergeEnv(os.Environ(), append([]string{ensureCCIPath()}, spec.Env...))
+	baseEnv := mergeEnv(os.Environ(), append([]string{ensureCCIPath()}, spec.Env...), spec.UnsetEnv)
 
 	mode := spec.ExecAs
 	if mode == "" {
@@ -246,7 +251,7 @@ func (r *OSRunner) buildCmd(ctx context.Context, resolvedBin string, spec Comman
 			"HOME=" + targetUser.HomeDir,
 		}
 		cmd := exec.CommandContext(ctx, resolvedBin, spec.Args...)
-		cmd.Env = mergeEnv(baseEnv, userEnv)
+		cmd.Env = mergeEnv(baseEnv, userEnv, spec.UnsetEnv)
 		cmd.Dir = spec.Dir
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 		return cmd, spec.FormatCommand(), nil
@@ -256,10 +261,14 @@ func (r *OSRunner) buildCmd(ctx context.Context, resolvedBin string, spec Comman
 		if err != nil {
 			return nil, "", fmt.Errorf("sudo required to run as %q: %w", spec.User, err)
 		}
-		sudoArgs := []string{"-n", "-u", spec.User, "--"}
+		sudoArgs := []string{"-n", "-u", spec.User, "--", "env"}
+		for _, k := range spec.UnsetEnv {
+			if k != "" {
+				sudoArgs = append(sudoArgs, "-u", k)
+			}
+		}
 		// Pass explicit HORCM/CCI env vars through `env` so sudo's env_reset preserves them.
 		envPrefix := append([]string{ensureCCIPath()}, spec.Env...)
-		sudoArgs = append(sudoArgs, "env")
 		sudoArgs = append(sudoArgs, envPrefix...)
 		sudoArgs = append(sudoArgs, resolvedBin)
 		sudoArgs = append(sudoArgs, spec.Args...)
@@ -274,12 +283,14 @@ func (r *OSRunner) buildCmd(ctx context.Context, resolvedBin string, spec Comman
 		if err != nil {
 			return nil, "", fmt.Errorf("su required to run as %q: %w", spec.User, err)
 		}
-		inner := buildShellLine(append([]string{ensureCCIPath()}, spec.Env...), resolvedBin, spec.Args)
+		envList := append([]string{ensureCCIPath()}, spec.Env...)
+		inner := buildShellLine(envList, spec.UnsetEnv, resolvedBin, spec.Args)
 		suArgs := []string{"-s", "/bin/sh", spec.User, "-c", inner}
 		cmd := exec.CommandContext(ctx, suPath, suArgs...)
 		cmd.Env = baseEnv
 		cmd.Dir = spec.Dir
-		return cmd, formatExecPreview("su", suArgs), nil
+		redactedInner := buildShellLineRedacted(envList, resolvedBin, spec.Args)
+		return cmd, formatExecPreview("su", []string{"-s", "/bin/sh", spec.User, "-c", redactedInner}), nil
 
 	default:
 		return nil, "", fmt.Errorf("unsupported --exec-as mode %q (valid: auto, direct, cred, sudo, su)", mode)
@@ -336,12 +347,21 @@ func ensureCCIPath() string {
 	return "PATH=" + strings.Join(out, ":")
 }
 
-func mergeEnv(base, overrides []string) []string {
+func mergeEnv(base, overrides, unset []string) []string {
+	unsetSet := make(map[string]struct{}, len(unset))
+	for _, k := range unset {
+		if k != "" {
+			unsetSet[k] = struct{}{}
+		}
+	}
 	idx := make(map[string]int, len(base)+len(overrides))
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok {
+			continue
+		}
+		if _, drop := unsetSet[k]; drop {
 			continue
 		}
 		if pos, exists := idx[k]; exists {
@@ -356,6 +376,9 @@ func mergeEnv(base, overrides []string) []string {
 		if !ok {
 			continue
 		}
+		if _, drop := unsetSet[k]; drop {
+			continue
+		}
 		if pos, exists := idx[k]; exists {
 			out[pos] = kv
 		} else {
@@ -366,8 +389,15 @@ func mergeEnv(base, overrides []string) []string {
 	return out
 }
 
-func buildShellLine(env []string, bin string, args []string) string {
+func buildShellLine(env, unset []string, bin string, args []string) string {
 	var b strings.Builder
+	for _, k := range unset {
+		if k != "" {
+			b.WriteString("unset ")
+			b.WriteString(shellQuote(k))
+			b.WriteString("; ")
+		}
+	}
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -382,6 +412,24 @@ func buildShellLine(env []string, bin string, args []string) string {
 	for _, a := range args {
 		b.WriteByte(' ')
 		b.WriteString(shellQuote(a))
+	}
+	return b.String()
+}
+
+func buildShellLineRedacted(env []string, bin string, args []string) string {
+	var b strings.Builder
+	for _, kv := range env {
+		b.WriteString(redactEnv(kv))
+		b.WriteByte(' ')
+	}
+	b.WriteString(shellQuote(bin))
+	for i, a := range args {
+		b.WriteByte(' ')
+		if i >= 2 && args[i-2] == "-login" {
+			b.WriteString("***")
+		} else {
+			b.WriteString(shellQuote(a))
+		}
 	}
 	return b.String()
 }
@@ -408,9 +456,11 @@ func shellQuote(s string) string {
 func formatExecPreview(bin string, args []string) string {
 	var b strings.Builder
 	b.WriteString(shellQuote(bin))
-	for _, a := range args {
+	for i, a := range args {
 		b.WriteByte(' ')
-		if strings.Contains(a, "PASS") && strings.Contains(a, "=") {
+		if i >= 2 && args[i-2] == "-login" {
+			b.WriteString("***")
+		} else if strings.Contains(a, "=") {
 			b.WriteString(redactEnv(a))
 		} else {
 			b.WriteString(shellQuote(a))
@@ -442,10 +492,11 @@ type MockRunner struct {
 // Run records the invocation and delegates to Handler.
 func (m *MockRunner) Run(ctx context.Context, spec CommandSpec) (Result, error) {
 	m.mu.Lock()
-	// Make a defensive copy of Args and Env so callers can inspect safely.
+	// Make a defensive copy of Args, Env, and UnsetEnv so callers can inspect safely.
 	copied := spec
 	copied.Args = append([]string(nil), spec.Args...)
 	copied.Env = append([]string(nil), spec.Env...)
+	copied.UnsetEnv = append([]string(nil), spec.UnsetEnv...)
 	m.Calls = append(m.Calls, copied)
 	handler := m.Handler
 	m.mu.Unlock()

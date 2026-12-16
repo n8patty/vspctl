@@ -301,7 +301,8 @@ func cloneAndSplitTI(ctx context.Context, client *Client, opts CloneOptions) (*C
 	}
 
 	// Step 5 (optional): Unpair / return to SMPL so the cloned LDEV is completely independent.
-	if opts.Simplex {
+	// Skip delete if a full TI Clone already transitioned directly to SMPL.
+	if opts.Simplex && (client.DryRun || !strings.EqualFold(result.FinalStatus, "SMPL")) {
 		delArgs := []string{"delete", "snapshot", "-ldev_id", srcID.Hex()}
 		if result.MirrorID != "" {
 			delArgs = append(delArgs, "-mirror_id", result.MirrorID)
@@ -333,14 +334,12 @@ func cloneAndSplitSI(ctx context.Context, client *Client, opts CloneOptions) (*C
 		targetArgs = append(targetArgs, "-d", dev)
 	}
 
-	// Step 1: paircreate (ShadowImage requires HORCC_MRCF=1)
+	// Step 1: paircreate (ShadowImage requires HORCC_MRCF=1).
+	// QuickSplit starts a normal ShadowImage copy and then splits immediately via `-fq quick`.
 	createArgs := append([]string{}, targetArgs...)
 	createArgs = append(createArgs, "-vl")
 	if opts.CopyPace > 0 {
 		createArgs = append(createArgs, "-c", strconv.Itoa(opts.CopyPace))
-	}
-	if opts.QuickSplit {
-		createArgs = append(createArgs, "-m", "nocopy")
 	}
 
 	if _, err := client.PairCmd(ctx, "paircreate", true, createArgs...); err != nil {
@@ -367,14 +366,14 @@ func cloneAndSplitSI(ctx context.Context, client *Client, opts CloneOptions) (*C
 		}
 	}
 
-	// Step 3: Split the pair (or Simplex split with `-S`).
+	// Step 3: Split the pair (Quick Split uses `-fq quick`; Simplex delete uses `-S`).
 	splitArgs := append([]string{}, targetArgs...)
 	desiredState := "psus"
 	if opts.Simplex {
 		splitArgs = append(splitArgs, "-S")
 		desiredState = "smpl"
 	} else if opts.QuickSplit {
-		splitArgs = append(splitArgs, "-q")
+		splitArgs = append(splitArgs, "-fq", "quick")
 	}
 
 	if _, err := client.PairCmd(ctx, "pairsplit", true, splitArgs...); err != nil {
@@ -390,9 +389,9 @@ func cloneAndSplitSI(ctx context.Context, client *Client, opts CloneOptions) (*C
 		}
 	}
 
-	// Step 5: Read final pair status via pairdisplay.
+	// Step 5: Read final pair status via pairdisplay -fcx.
 	dispArgs := append([]string{}, targetArgs...)
-	dispArgs = append(dispArgs, "-fx")
+	dispArgs = append(dispArgs, "-fcx")
 	dispRes, err := client.PairCmd(ctx, "pairdisplay", true, dispArgs...)
 
 	res := &CloneResult{
@@ -430,12 +429,16 @@ func waitForSnapshotState(
 ) (SnapshotPair, error) {
 	deadline := time.Now().Add(timeout)
 	interval := client.PollInterval
+	sawPair := false
+	missingPolls := 0
 
 	for {
 		pairs, err := client.GetSnapshots(ctx, &srcID, "")
 		if err == nil {
 			pair, found := findMatchingSnapshotPairByMUOrTarget(pairs, group, mirrorID, targetID)
 			if found {
+				sawPair = true
+				missingPolls = 0
 				st := strings.ToUpper(pair.Status)
 				if onProgress != nil {
 					stage := "split"
@@ -455,13 +458,17 @@ func waitForSnapshotState(
 					return pair, nil
 				}
 			} else if fullClone {
+				missingPolls++
 				// Full TI Clone automatically transitions to SMPL / disappears from active snapshot table upon 100% completion.
-				return SnapshotPair{
-					Group:    group,
-					Status:   "SMPL",
-					MirrorID: mirrorID,
-					CopyPct:  100,
-				}, nil
+				// Confirm disappearance across 2 polls if we never previously saw the pair to avoid transient empty-read false positives.
+				if sawPair || missingPolls >= 2 {
+					return SnapshotPair{
+						Group:    group,
+						Status:   "SMPL",
+						MirrorID: mirrorID,
+						CopyPct:  100,
+					}, nil
+				}
 			}
 		}
 
@@ -493,10 +500,10 @@ func findMatchingSnapshotPairByMUOrTarget(pairs []SnapshotPair, group, mirrorID 
 			if targetID == 0 {
 				return p, true
 			}
-			if parsed, err := parseRaidcomLDEVField(p.PairedLDEV); err == nil && parsed == targetID {
+			if parsed, err := parseHexLDEVField(p.PairedLDEV); err == nil && parsed == targetID {
 				return p, true
 			}
-			if parsed, err := parseRaidcomLDEVField(p.LDEV); err == nil && parsed == targetID {
+			if parsed, err := parseHexLDEVField(p.LDEV); err == nil && parsed == targetID {
 				return p, true
 			}
 		}

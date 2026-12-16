@@ -272,6 +272,7 @@ EXAMPLES
 		ProcRoot:     a.ProcRoot,
 		UDSDir:       a.UDSDir,
 		ExpectedUser: expectedUser,
+		ExecAs:       execx.ExecAsMode(g.ExecAs),
 		CheckDevices: checkDevs,
 		Probe:        probe,
 		ProbeTimeout: probeTimeout,
@@ -483,6 +484,11 @@ DESCRIPTION
 
 	for _, r := range results {
 		if !r.Success {
+			// On restart, an initial stop failure is expected if the instance was already stopped;
+			// only fail the command if the start phase failed.
+			if action == "restart" && r.Action == "stop" {
+				continue
+			}
 			return &ExitCodeError{Code: 1}
 		}
 	}

@@ -385,7 +385,10 @@ func DeleteLDEV(ctx context.Context, client *Client, id ldevid.ID, unmap, force 
 	}
 	if !client.DryRun && !force {
 		info, err := client.GetLDEV(ctx, id)
-		if err == nil && info.NumPorts > 0 {
+		if err != nil {
+			return fmt.Errorf("pre-delete safety check failed for LDEV %s (pass --force to skip): %w", id.Hex(), err)
+		}
+		if info.NumPorts > 0 {
 			if !unmap {
 				return fmt.Errorf("LDEV %s is mapped to %d port(s) (%s); pass --unmap or --force to proceed",
 					id.Hex(), info.NumPorts, strings.Join(info.Ports, ", "))

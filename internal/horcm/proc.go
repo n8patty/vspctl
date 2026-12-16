@@ -122,7 +122,10 @@ func ScanProcesses(procRoot string) ([]ProcessInfo, error) {
 			UID:      -1,
 		}
 
-		parseProcStatus(filepath.Join(pidDir, "status"), &p)
+		if !parseProcStatus(filepath.Join(pidDir, "status"), &p) {
+			// Process exited between reading /proc/<pid>/comm and /proc/<pid>/status.
+			continue
+		}
 		if p.UID >= 0 {
 			p.User = lookupUserCached(p.UID, uidCache)
 		}
@@ -159,10 +162,10 @@ func splitCmdline(raw []byte) []string {
 	return out
 }
 
-func parseProcStatus(statusPath string, p *ProcessInfo) {
+func parseProcStatus(statusPath string, p *ProcessInfo) bool {
 	f, err := os.Open(statusPath)
 	if err != nil {
-		return
+		return false
 	}
 	defer f.Close()
 
@@ -202,6 +205,7 @@ func parseProcStatus(statusPath string, p *ProcessInfo) {
 			break
 		}
 	}
+	return p.UID >= 0
 }
 
 func readSystemUptime(procRoot string) float64 {

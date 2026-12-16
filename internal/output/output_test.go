@@ -70,4 +70,31 @@ func TestPrinterTableAndJSON(t *testing.T) {
 	if !strings.Contains(buf.String(), `"ok": 1`) {
 		t.Errorf("unexpected JSON output: %s", buf.String())
 	}
+
+	// Verify ANSI-colored badges do not skew column alignment in WriteTable.
+	buf.Reset()
+	pc := &Printer{Out: &buf, Err: &buf, Format: FormatTable, Color: true}
+	if err := pc.WriteTable([]string{"INST", "STATE", "PID"}, [][]string{
+		{"0", pc.Badge("STOPPED"), "-"},
+		{"100", pc.Badge("OK"), "1234"},
+	}); err != nil {
+		t.Fatalf("colored WriteTable: %v", err)
+	}
+	outLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(outLines) != 4 {
+		t.Fatalf("expected 4 lines, got %d:\n%s", len(outLines), buf.String())
+	}
+	stripANSI := func(s string) string {
+		for _, code := range []string{"\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[0m"} {
+			s = strings.ReplaceAll(s, code, "")
+		}
+		return s
+	}
+	hdrPIDCol := strings.Index(outLines[0], "PID")
+	row0PIDCol := strings.Index(stripANSI(outLines[2]), "-")
+	row1PIDCol := strings.Index(stripANSI(outLines[3]), "1234")
+	if hdrPIDCol != row0PIDCol || hdrPIDCol != row1PIDCol {
+		t.Errorf("ANSI color skewed column alignment: hdr=%d row0=%d row1=%d\n%s",
+			hdrPIDCol, row0PIDCol, row1PIDCol, buf.String())
+	}
 }

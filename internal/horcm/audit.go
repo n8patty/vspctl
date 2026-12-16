@@ -29,6 +29,7 @@ type AuditOptions struct {
 	ProcRoot     string
 	UDSDir       string
 	ExpectedUser string
+	ExecAs       execx.ExecAsMode
 	CheckDevices bool
 	Probe        bool
 	ProbeTimeout time.Duration
@@ -217,11 +218,14 @@ func Audit(ctx context.Context, opts AuditOptions) (*AuditReport, error) {
 			}
 			if entry.Service != "" {
 				key := strings.ToLower(entry.Service)
-				serviceUsers[key] = append(serviceUsers[key], inst)
+				if !slices.Contains(serviceUsers[key], inst) {
+					serviceUsers[key] = append(serviceUsers[key], inst)
+				}
 			}
 		}
 
 		if _, exists := entriesByInst[inst]; exists {
+			entry.State = StateInvalid
 			entry.Issues = append(entry.Issues, "duplicate horcm config for same instance")
 			duplicateConfigs = append(duplicateConfigs, *entry)
 			continue
@@ -327,7 +331,11 @@ func Audit(ctx context.Context, opts AuditOptions) (*AuditReport, error) {
 				go func() {
 					defer wg.Done()
 					for idx := range jobs {
-						probeInstance(ctx, opts.Runner, opts.ExpectedUser, probeTimeout, &allEntries[idx])
+						probeUser := allEntries[idx].RunUser
+						if probeUser == "" {
+							probeUser = opts.ExpectedUser
+						}
+						probeInstance(ctx, opts.Runner, probeUser, opts.ExecAs, probeTimeout, &allEntries[idx])
 					}
 				}()
 			}
@@ -414,7 +422,7 @@ func discoverConfFiles(dirs []string) []string {
 }
 
 func hasCriticalConfigMissing(e *AuditEntry) bool {
-	return e.MonIP == "" && e.Service == "" && len(e.CmdDevices) == 0
+	return e.MonIP == "" || e.Service == "" || len(e.CmdDevices) == 0
 }
 
 func hasStaleSocket(udsDir string, instance int) bool {
@@ -431,15 +439,16 @@ func hasStaleSocket(udsDir string, instance int) bool {
 	return false
 }
 
-func probeInstance(ctx context.Context, runner execx.Runner, runUser string, timeout time.Duration, entry *AuditEntry) {
+func probeInstance(ctx context.Context, runner execx.Runner, runUser string, execAs execx.ExecAsMode, timeout time.Duration, entry *AuditEntry) {
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	spec := execx.CommandSpec{
-		Name: "raidqry",
-		Args: []string{"-l", fmt.Sprintf("-I%d", entry.Instance)},
-		Env:  []string{fmt.Sprintf("HORCMINST=%d", entry.Instance)},
-		User: runUser,
+		Name:   "raidqry",
+		Args:   []string{"-l", fmt.Sprintf("-I%d", entry.Instance)},
+		Env:    []string{fmt.Sprintf("HORCMINST=%d", entry.Instance)},
+		User:   runUser,
+		ExecAs: execAs,
 	}
 	res, err := runner.Run(pctx, spec)
 	ok := err == nil
