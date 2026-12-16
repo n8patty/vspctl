@@ -1,0 +1,502 @@
+package horcm
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	// DefaultUser is the standard service account that owns and runs HORCM instances.
+	DefaultUser = "dsan001"
+	// DefaultConfDir is the standard Linux directory for horcm<N>.conf files.
+	DefaultConfDir = "/etc"
+	// DefaultUDSDir is the default CCI UNIX domain socket directory.
+	DefaultUDSDir = "/HORCM/.uds"
+	// DefaultPoll is the default HORCM_MON polling interval (in 10ms units -> 10s).
+	DefaultPoll = 1000
+	// DefaultTimeout is the default HORCM_MON timeout (in 10ms units -> 30s).
+	DefaultTimeout = 3000
+	// DefaultIPCMDPort is the standard UDP port for Hitachi VSP virtual IP command devices.
+	DefaultIPCMDPort = 31001
+	// DefaultBasePort is used to derive an automatic local HORCM_MON UDP port (DefaultBasePort + instance).
+	DefaultBasePort = 11000
+	// MaxInstance is the Hitachi CCI upper bound for HORCM instance numbers (0..2047).
+	MaxInstance = 2047
+)
+
+// MonitorConfig represents the HORCM_MON section.
+type MonitorConfig struct {
+	IPAddress string `json:"ip_address"`
+	Service   string `json:"service"`
+	Poll      int    `json:"poll"`
+	Timeout   int    `json:"timeout"`
+}
+
+// LDEVEntry represents a single row in HORCM_LDEV.
+type LDEVEntry struct {
+	DevGroup string `json:"dev_group"`
+	DevName  string `json:"dev_name"`
+	Serial   string `json:"serial"`
+	LDEVID   string `json:"ldev_id"`
+	MirrorID string `json:"mirror_id,omitempty"`
+}
+
+// LDEVGroupEntry represents a single row in HORCM_LDEVG.
+type LDEVGroupEntry struct {
+	DevGroup  string `json:"dev_group"`
+	Serial    string `json:"serial"`
+	GroupName string `json:"group_name"`
+}
+
+// InstEntry represents a peer row in HORCM_INST.
+type InstEntry struct {
+	DevGroup  string `json:"dev_group"`
+	IPAddress string `json:"ip_address"`
+	Service   string `json:"service"`
+}
+
+// Config represents a parsed or generated horcm<N>.conf configuration file.
+type Config struct {
+	Instance      int              `json:"instance"`
+	Path          string           `json:"path,omitempty"`
+	Mon           MonitorConfig    `json:"mon"`
+	HasMon        bool             `json:"-"`
+	CmdUnits      [][]string       `json:"cmd_units"`
+	HasCmd        bool             `json:"-"`
+	LDEVs         []LDEVEntry      `json:"ldevs,omitempty"`
+	LDEVGs        []LDEVGroupEntry `json:"ldevgs,omitempty"`
+	Insts         []InstEntry      `json:"insts,omitempty"`
+	Owner         string           `json:"owner,omitempty"`
+	Mode          string           `json:"mode,omitempty"`
+	ParseWarnings []string         `json:"parse_warnings,omitempty"`
+}
+
+// FlatCmdDevices returns all command devices flattened across storage units.
+func (c Config) FlatCmdDevices() []string {
+	var total int
+	for _, unit := range c.CmdUnits {
+		total += len(unit)
+	}
+	out := make([]string, 0, total)
+	for _, unit := range c.CmdUnits {
+		out = append(out, unit...)
+	}
+	return out
+}
+
+// DefaultConfPath returns the canonical path for an instance (e.g. /etc/horcm100.conf).
+func DefaultConfPath(confDir string, instance int) string {
+	if confDir == "" {
+		confDir = DefaultConfDir
+	}
+	return filepath.Join(confDir, fmt.Sprintf("horcm%d.conf", instance))
+}
+
+// DaemonName returns the expected Hitachi CCI daemon process name for an instance.
+// Hitachi CCI zero-pads single-digit instances (e.g., horcmd_00, horcmd_05, horcmd_100).
+func DaemonName(instance int) string {
+	return fmt.Sprintf("horcmd_%02d", instance)
+}
+
+// InstanceFromFilename extracts the HORCM instance number from "horcm<N>.conf".
+func InstanceFromFilename(name string) (int, bool) {
+	base := filepath.Base(name)
+	if !strings.HasPrefix(base, "horcm") || !strings.HasSuffix(base, ".conf") {
+		return 0, false
+	}
+	numStr := base[len("horcm") : len(base)-len(".conf")]
+	if numStr == "" {
+		return 0, false
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return 0, false
+		}
+	}
+	inst, err := strconv.Atoi(numStr)
+	if err != nil || inst < 0 || inst > MaxInstance {
+		return 0, false
+	}
+	return inst, true
+}
+
+// FormatIPCMD normalizes an IP or host[:port] into Linux Hitachi CCI virtual
+// IP command device syntax: `\\.\IPCMD-<host>-<port>`.
+func FormatIPCMD(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("empty IPCMD address")
+	}
+	if strings.HasPrefix(s, `\\.\IPCMD-`) {
+		rest := strings.TrimPrefix(s, `\\.\IPCMD-`)
+		if rest == "" {
+			return "", fmt.Errorf("incomplete IPCMD entry %q", raw)
+		}
+		return s, nil
+	}
+	if strings.HasPrefix(s, "IPCMD-") {
+		return `\\.\` + s, nil
+	}
+
+	host := s
+	port := strconv.Itoa(DefaultIPCMDPort)
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		host = h
+		port = p
+	} else if strings.Count(s, ":") == 1 {
+		h, p, _ := strings.Cut(s, ":")
+		host = h
+		port = p
+	}
+	if host == "" {
+		return "", fmt.Errorf("missing host in IPCMD %q", raw)
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", fmt.Errorf("invalid IPCMD port %q in %q", port, raw)
+	}
+	return fmt.Sprintf(`\\.\IPCMD-%s-%d`, host, portNum), nil
+}
+
+// ParseLDEVSpec parses a CLI flag value "group:dev_name:serial:ldev_id[:mirror_id]"
+// into an LDEVEntry.
+func ParseLDEVSpec(spec string) (LDEVEntry, error) {
+	parts := strings.Split(spec, ":")
+	if len(parts) < 4 || len(parts) > 5 {
+		return LDEVEntry{}, fmt.Errorf("invalid HORCM_LDEV entry %q (expected group:dev_name:serial:ldev_id[:mu])", spec)
+	}
+	e := LDEVEntry{
+		DevGroup: strings.TrimSpace(parts[0]),
+		DevName:  strings.TrimSpace(parts[1]),
+		Serial:   strings.TrimSpace(parts[2]),
+		LDEVID:   strings.TrimSpace(parts[3]),
+	}
+	if len(parts) == 5 {
+		e.MirrorID = strings.TrimSpace(parts[4])
+	}
+	if e.DevGroup == "" || e.DevName == "" || e.Serial == "" || e.LDEVID == "" {
+		return LDEVEntry{}, fmt.Errorf("incomplete HORCM_LDEV entry %q", spec)
+	}
+	return e, nil
+}
+
+// ParseInstSpec parses a CLI flag value "group:ip_address:service" into an InstEntry.
+func ParseInstSpec(spec string) (InstEntry, error) {
+	parts := strings.Split(spec, ":")
+	if len(parts) != 3 {
+		return InstEntry{}, fmt.Errorf("invalid HORCM_INST entry %q (expected group:ip:service)", spec)
+	}
+	e := InstEntry{
+		DevGroup:  strings.TrimSpace(parts[0]),
+		IPAddress: strings.TrimSpace(parts[1]),
+		Service:   strings.TrimSpace(parts[2]),
+	}
+	if e.DevGroup == "" || e.IPAddress == "" || e.Service == "" {
+		return InstEntry{}, fmt.Errorf("incomplete HORCM_INST entry %q", spec)
+	}
+	return e, nil
+}
+
+// Validate checks a Config for structural errors before rendering or starting.
+func (c Config) Validate() error {
+	if c.Instance < 0 || c.Instance > MaxInstance {
+		return fmt.Errorf("instance %d out of range (0..%d)", c.Instance, MaxInstance)
+	}
+	if strings.TrimSpace(c.Mon.IPAddress) == "" {
+		return fmt.Errorf("HORCM_MON ip_address is required")
+	}
+	if strings.TrimSpace(c.Mon.Service) == "" {
+		return fmt.Errorf("HORCM_MON service/port is required")
+	}
+	if c.Mon.Poll <= 0 {
+		return fmt.Errorf("HORCM_MON poll must be > 0")
+	}
+	if c.Mon.Timeout <= 0 {
+		return fmt.Errorf("HORCM_MON timeout must be > 0")
+	}
+	if len(c.FlatCmdDevices()) == 0 {
+		return fmt.Errorf("HORCM_CMD requires at least one command device or IPCMD endpoint")
+	}
+	return nil
+}
+
+// Render generates a clean, valid Hitachi CCI horcm<N>.conf file body.
+func Render(c Config) (string, error) {
+	if err := c.Validate(); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# Generated by vspctl for HORCM instance %d\n", c.Instance))
+	b.WriteString("HORCM_MON\n")
+	b.WriteString("#ip_address\tservice\tpoll(10ms)\ttimeout(10ms)\n")
+	b.WriteString(fmt.Sprintf("%s\t%s\t%d\t%d\n", c.Mon.IPAddress, c.Mon.Service, c.Mon.Poll, c.Mon.Timeout))
+
+	b.WriteString("\nHORCM_CMD\n")
+	b.WriteString("#dev_name\t[dev_name ...]\n")
+	for _, unit := range c.CmdUnits {
+		clean := make([]string, 0, len(unit))
+		for _, dev := range unit {
+			if s := strings.TrimSpace(dev); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) > 0 {
+			b.WriteString(strings.Join(clean, "\t"))
+			b.WriteByte('\n')
+		}
+	}
+
+	if len(c.LDEVs) > 0 {
+		b.WriteString("\nHORCM_LDEV\n")
+		b.WriteString("#dev_group\tdev_name\tSerial#\tCU:LDEV(LDEV#)\tMU#\n")
+		for _, e := range c.LDEVs {
+			if e.MirrorID != "" {
+				b.WriteString(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\n", e.DevGroup, e.DevName, e.Serial, e.LDEVID, e.MirrorID))
+			} else {
+				b.WriteString(fmt.Sprintf("%s\t%s\t%s\t%s\n", e.DevGroup, e.DevName, e.Serial, e.LDEVID))
+			}
+		}
+	}
+
+	if len(c.LDEVGs) > 0 {
+		b.WriteString("\nHORCM_LDEVG\n")
+		b.WriteString("#dev_group\tSerial#\tGroup_Name\n")
+		for _, g := range c.LDEVGs {
+			b.WriteString(fmt.Sprintf("%s\t%s\t%s\n", g.DevGroup, g.Serial, g.GroupName))
+		}
+	}
+
+	if len(c.Insts) > 0 {
+		b.WriteString("\nHORCM_INST\n")
+		b.WriteString("#dev_group\tip_address\tservice\n")
+		for _, inst := range c.Insts {
+			b.WriteString(fmt.Sprintf("%s\t%s\t%s\n", inst.DevGroup, inst.IPAddress, inst.Service))
+		}
+	}
+
+	return b.String(), nil
+}
+
+// ParseFile reads and parses a horcm<N>.conf file from disk, collecting file
+// metadata (permissions and owner).
+func ParseFile(path string) (Config, error) {
+	inst, ok := InstanceFromFilename(path)
+	if !ok {
+		inst = -1
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return Config{Instance: inst, Path: path}, err
+	}
+	defer f.Close()
+
+	cfg, err := Parse(f, inst, path)
+	if err != nil {
+		return cfg, err
+	}
+
+	if info, statErr := f.Stat(); statErr == nil {
+		cfg.Mode = fmt.Sprintf("%04o", info.Mode().Perm())
+		cfg.Owner = fileOwnerName(info)
+	}
+	return cfg, nil
+}
+
+// Parse parses a horcm*.conf stream without regex overhead.
+func Parse(r io.Reader, instance int, path string) (Config, error) {
+	cfg := Config{
+		Instance: instance,
+		Path:     path,
+	}
+
+	scanner := bufio.NewScanner(r)
+	// Support long HORCM_CMD lines with many alternate paths.
+	scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
+
+	var section string
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := scanner.Text()
+		// Strip comments starting with '#'.
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		// Detect section headers.
+		fields := strings.Fields(line)
+		if len(fields) == 1 && strings.HasPrefix(fields[0], "HORCM_") {
+			section = fields[0]
+			continue
+		}
+
+		switch section {
+		case "HORCM_MON":
+			if len(fields) < 4 {
+				cfg.ParseWarnings = append(cfg.ParseWarnings,
+					fmt.Sprintf("line %d: malformed HORCM_MON row (expected 4 fields, got %d)", lineNo, len(fields)))
+				continue
+			}
+			poll, err1 := strconv.Atoi(fields[2])
+			timeout, err2 := strconv.Atoi(fields[3])
+			if err1 != nil || err2 != nil {
+				cfg.ParseWarnings = append(cfg.ParseWarnings,
+					fmt.Sprintf("line %d: non-numeric poll/timeout in HORCM_MON", lineNo))
+				continue
+			}
+			cfg.Mon = MonitorConfig{
+				IPAddress: fields[0],
+				Service:   fields[1],
+				Poll:      poll,
+				Timeout:   timeout,
+			}
+			cfg.HasMon = true
+
+		case "HORCM_CMD", "HORCM_VCMD":
+			unit := make([]string, len(fields))
+			copy(unit, fields)
+			cfg.CmdUnits = append(cfg.CmdUnits, unit)
+			cfg.HasCmd = true
+
+		case "HORCM_LDEV", "HORCM_DEV":
+			if len(fields) >= 4 {
+				entry := LDEVEntry{
+					DevGroup: fields[0],
+					DevName:  fields[1],
+					Serial:   fields[2],
+					LDEVID:   fields[3],
+				}
+				if len(fields) >= 5 {
+					entry.MirrorID = fields[4]
+				}
+				cfg.LDEVs = append(cfg.LDEVs, entry)
+			}
+
+		case "HORCM_LDEVG":
+			if len(fields) >= 3 {
+				cfg.LDEVGs = append(cfg.LDEVGs, LDEVGroupEntry{
+					DevGroup:  fields[0],
+					Serial:    fields[1],
+					GroupName: fields[2],
+				})
+			}
+
+		case "HORCM_INST", "HORCM_INSTP":
+			if len(fields) >= 3 {
+				cfg.Insts = append(cfg.Insts, InstEntry{
+					DevGroup:  fields[0],
+					IPAddress: fields[1],
+					Service:   fields[2],
+				})
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return cfg, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// WriteAtomic writes content to path via a temp file in the same directory,
+// sets permissions and optional owner/group, and atomically renames into place.
+func WriteAtomic(path string, content string, mode os.FileMode, ownerUser, ownerGroup string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("ensure config dir %s: %w", dir, err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".horcm-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write %s: %w", tmpPath, err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", tmpPath, err)
+	}
+
+	if ownerUser != "" || ownerGroup != "" {
+		uid, gid, err := resolveOwner(ownerUser, ownerGroup)
+		if err != nil {
+			return err
+		}
+		// Only chown when effective ownership differs from desired ownership.
+		curUID := os.Geteuid()
+		curGID := os.Getegid()
+		if (uid != -1 && uid != curUID) || (gid != -1 && gid != curGID) {
+			if err := os.Chown(tmpPath, uid, gid); err != nil {
+				return fmt.Errorf("chown %s to %s:%s failed (run as root or as %s): %w", path, ownerUser, ownerGroup, ownerUser, err)
+			}
+		}
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename %s -> %s: %w", tmpPath, path, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func resolveOwner(ownerUser, ownerGroup string) (int, int, error) {
+	uid := -1
+	gid := -1
+	if ownerUser != "" {
+		u, err := user.Lookup(ownerUser)
+		if err != nil {
+			return -1, -1, fmt.Errorf("lookup user %q: %w", ownerUser, err)
+		}
+		v, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			return -1, -1, fmt.Errorf("parse uid %q: %w", u.Uid, err)
+		}
+		uid = v
+		if ownerGroup == "" {
+			if g, err := strconv.Atoi(u.Gid); err == nil {
+				gid = g
+			}
+		}
+	}
+	if ownerGroup != "" {
+		g, err := user.LookupGroup(ownerGroup)
+		if err != nil {
+			return -1, -1, fmt.Errorf("lookup group %q: %w", ownerGroup, err)
+		}
+		v, err := strconv.Atoi(g.Gid)
+		if err != nil {
+			return -1, -1, fmt.Errorf("parse gid %q: %w", g.Gid, err)
+		}
+		gid = v
+	}
+	return uid, gid, nil
+}

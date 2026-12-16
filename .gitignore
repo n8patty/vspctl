@@ -1,0 +1,12 @@
+# Compiled binary
+/vspctl
+
+# Go test/coverage artifacts
+*.test
+*.out
+coverage.txt
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~
